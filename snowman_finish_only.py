@@ -409,7 +409,7 @@ def format_periodic_streak_dashboard(st: dict) -> str:
     now_str = datetime.now().strftime("%H:%M")
 
     return (
-        f"📋 لوحة استراتيجية انتظار الستريك ({EE_STREAK_TRIGGER}x E->E)\n"
+        f"📋 لوحة استراتيجية انتظار الستريك (3x E->E)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"✅ فزنا: {wins}\n"
         f"❌ خسرنا: {losses}\n"
@@ -516,4 +516,138 @@ def handle_signal_on_finished_match(state: dict, finished_match: dict, live_matc
 
 
 def maybe_send_periodic_dashboard(state: dict, now_ts: float | None = None) -> None:
-    st = ensure_signal_
+    st = ensure_signal_tracker(state)
+    current_ts = time.time() if now_ts is None else float(now_ts)
+    last_ts = float(st.get("last_dashboard_ts") or 0.0)
+    if last_ts <= 0.0:
+        st["last_dashboard_ts"] = current_ts
+        return
+    if (current_ts - last_ts) >= DASHBOARD_INTERVAL_SECONDS:
+        st["last_dashboard_ts"] = current_ts
+        tg_send_message(format_periodic_streak_dashboard(st))
+
+
+def load_json(path: str, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path: str, data) -> None:
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def sync_cycle(cookie: str, state: dict) -> None:
+    headers = dict(DEFAULT_HEADERS)
+    if cookie:
+        headers["Cookie"] = cookie
+
+    feed_json = http_get_json(f"{BASE_URL}{FEED_PATH}", headers=headers)
+    if not feed_json:
+        maybe_send_periodic_dashboard(state)
+        save_json(STATE_FILE, state)
+        return
+
+    raw_list = feed_json.get("Value") if isinstance(feed_json.get("Value"), list) else []
+    candidates = extract_upcoming_4x4_candidates(raw_list)
+    live_matches: dict[str, dict] = {}
+    for g in raw_list:
+        rec = parse_live_game(g)
+        if rec:
+            live_matches[rec["id"]] = rec
+
+    for gid, rec in live_matches.items():
+        ev_json = http_get_json(f"{BASE_URL}{EVENTS_PATH_TMPL.format(game_id=gid)}", headers=headers)
+        ev_scores = extract_from_game_events(ev_json or {})
+        if ev_scores:
+            if ev_scores.get("h1"):
+                rec["h1"] = format_colon_score(ev_scores["h1"])
+                p = parse_score_str(ev_scores["h1"])
+                if p:
+                    rec["p1"] = parity_label(p[0], p[1])
+            if ev_scores.get("h2"):
+                rec["h2"] = format_colon_score(ev_scores["h2"])
+                p = parse_score_str(ev_scores["h2"])
+                if p:
+                    rec["p2"] = parity_label(p[0], p[1])
+            if ev_scores.get("ft"):
+                rec["ft"] = format_colon_score(ev_scores["ft"])
+            if rec["p1"] and rec["p2"]:
+                rec["pattern"] = f"{rec['p1'][0]}->{rec['p2'][0]}"
+            if ev_scores.get("explicit_end"):
+                rec["is_finished"] = True
+        time.sleep(0.25)
+
+    posted_ids = set(state.get("posted_ids") or [])
+    last_seen_live: dict[str, dict] = dict(state.get("last_seen_live") or {})
+    missing_counts: dict[str, int] = dict(state.get("missing_counts") or {})
+    ensure_signal_tracker(state)
+
+    newly_finished: list[dict] = []
+
+    for gid, rec in live_matches.items():
+        missing_counts[gid] = 0
+        prev = last_seen_live.get(gid, {})
+        merged = {**prev, **{k: v for k, v in rec.items() if v is not None}}
+        if not merged.get("pattern") and merged.get("p1") and merged.get("p2"):
+            merged["pattern"] = f"{merged['p1'][0]}->{merged['p2'][0]}"
+        last_seen_live[gid] = merged
+
+        if merged.get("is_finished") and gid not in posted_ids and (merged.get("ft") or merged.get("h1")):
+            posted_ids.add(gid)
+            tg_send_message(format_finished_post(merged))
+            newly_finished.append(merged)
+
+    for gid, prev in list(last_seen_live.items()):
+        if gid in live_matches or gid in posted_ids:
+            continue
+        missing_counts[gid] = int(missing_counts.get(gid) or 0) + 1
+        if missing_counts[gid] >= MISSING_CYCLES_TO_FINISH and (prev.get("ft") or prev.get("h1")):
+            if not prev.get("pattern") and prev.get("p1") and prev.get("p2"):
+                prev["pattern"] = f"{prev['p1'][0]}->{prev['p2'][0]}"
+            posted_ids.add(gid)
+            tg_send_message(format_finished_post(prev))
+            newly_finished.append(prev)
+            last_seen_live.pop(gid, None)
+
+    for fin_match in newly_finished:
+        handle_signal_on_finished_match(state, fin_match, live_matches, candidates)
+
+    if state["signal_tracker"].get("awaiting_next_match_for_signal") and not state["signal_tracker"].get("active_signal"):
+        handle_signal_on_finished_match(state, {}, live_matches, candidates)
+
+    maybe_send_periodic_dashboard(state)
+
+    state["posted_ids"] = list(posted_ids)[-500:]
+    state["last_seen_live"] = {k: v for k, v in last_seen_live.items() if k not in posted_ids}
+    state["missing_counts"] = {k: v for k, v in missing_counts.items() if k not in posted_ids}
+    save_json(STATE_FILE, state)
+    st = state["signal_tracker"]
+    print(
+        f"[{datetime.now().strftime('%H:%M:%S')}] Live now: {len(live_matches)} | Finished sent: {len(posted_ids)} | "
+        f"EE streak: {st.get('ee_streak', 0)} | Signals W/L: {st.get('wins', 0)}/{st.get('losses', 0)}"
+    )
+
+
+def main() -> None:
+    cookie = load_cookie()
+    state = load_json(STATE_FILE, {})
+    ensure_signal_tracker(state)
+    while True:
+        try:
+            sync_cycle(cookie, state)
+        except Exception as exc:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Error handled: {exc}")
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
