@@ -21,7 +21,7 @@ COOKIE_FILE = "coinplay_cookie.txt"
 
 POLL_INTERVAL_SECONDS = 8
 MISSING_CYCLES_TO_FINISH = 3
-EE_STREAK_TRIGGER = 2
+SIGNAL_H1_GOALS_SUM = 6
 DASHBOARD_INTERVAL_SECONDS = 600  # كل 10 دقائق
 
 TG_BOT_TOKEN = os.environ.get(
@@ -370,31 +370,53 @@ def format_finished_post(m: dict) -> str:
     )
 
 
-def format_signal_alert(match_name: str, streak_count: int) -> str:
+def h1_total_goals(finished_match: dict) -> int | None:
+    parsed_h1 = parse_score_str(finished_match.get("h1"))
+    if parsed_h1:
+        return parsed_h1[0] + parsed_h1[1]
+    return None
+
+
+def is_strategy_win(finished_match: dict) -> bool:
+    pat = str(finished_match.get("pattern") or "")
+    if pat == "E->E":
+        return False
+    p1 = str(finished_match.get("p1") or "")
+    p2 = str(finished_match.get("p2") or "")
+    if p1 == "ODD" or p2 == "ODD":
+        return True
+    return pat in ("O->O", "E->O", "O->E")
+
+
+def format_signal_alert(match_name: str, h1_score_str: str) -> str:
     return (
-        f"🚨 إشارة فردي فردي (O->O)\n"
-        f"🔁 ستريك زوجي زوجي وصل: {streak_count} مباريات متتالية\n"
+        f"🚨 إشارة دخول جديدة (شوط 1 = {SIGNAL_H1_GOALS_SUM})\n"
+        f"📌 المباراة السابقة أنهت الشوط الأول بـ: {h1_score_str} (مجموع {SIGNAL_H1_GOALS_SUM})\n"
         f"🎯 المباراة المستهدفة: {match_name}\n"
-        f"📌 السوق المطلوب: فردي فردي (O->O)"
+        f"🎮 المطلوب: فردي فردي (O->O)\n"
+        f"✅ فوز: شوط 1 فردي أو شوط 2 فردي | ❌ خسارة: زوجي زوجي فقط"
     )
 
 
-def format_signal_settlement(signal_rec: dict, finished_match: dict, won: bool) -> str:
+def format_signal_settlement(signal_rec: dict, finished_match: dict, won: bool, st: dict) -> str:
     match_name = signal_rec.get("target_match_name") or f"{finished_match.get('opp1')} vs {finished_match.get('opp2')}"
     ft = format_colon_score(finished_match.get("ft"))
     h1 = format_colon_score(finished_match.get("h1"))
     h2 = format_colon_score(finished_match.get("h2"))
     pat = finished_match.get("pattern") or "-"
     pat_ar = PATTERN_AR_LABEL.get(pat, (pat, False))[0]
-    status_line = "✅ فوز إشارة فردي فردي (WIN)" if won else "❌ خسارة إشارة فردي فردي (LOSS)"
-    wins = signal_rec.get("wins_after", 0)
-    losses = signal_rec.get("losses_after", 0)
+    status_line = "✅ فوز (WIN)" if won else "❌ خسارة (LOSS)"
+    wins = int(st.get("wins") or 0)
+    losses = int(st.get("losses") or 0)
+    max_w = int(st.get("max_win_streak") or 0)
+    max_l = int(st.get("max_loss_streak") or 0)
 
     return (
         f"{status_line}\n"
         f"⚽ المباراة: {match_name}\n"
         f"📊 النتيجة: {ft} ({h1} {h2}) | النمط: {pat_ar}\n"
-        f"📈 سجل الإشارات: {wins} فوز / {losses} خسارة"
+        f"📈 السجل: {wins} فوز / {losses} خسارة\n"
+        f"🏆 أقصى ستريك فوز: {max_w} | 💥 أقصى ستريك خسارة: {max_l}"
     )
 
 
@@ -403,20 +425,25 @@ def format_periodic_streak_dashboard(st: dict) -> str:
     losses = int(st.get("losses") or 0)
     total = wins + losses
     win_rate = f"{(wins / total) * 100:.1f}%" if total > 0 else "0.0%"
-    ee_streak = int(st.get("ee_streak") or 0)
+    win_streak = int(st.get("win_streak") or 0)
+    loss_streak = int(st.get("loss_streak") or 0)
+    max_win_streak = int(st.get("max_win_streak") or 0)
+    max_loss_streak = int(st.get("max_loss_streak") or 0)
+    h1_six_count = int(st.get("h1_six_triggers_count") or 0)
     active = st.get("active_signal") if isinstance(st.get("active_signal"), dict) else None
     active_text = active.get("target_match_name") if active else "لا توجد مباراة نشطة حالياً"
     now_str = datetime.now().strftime("%H:%M")
 
     return (
-        f"📋 لوحة استراتيجية انتظار الستريك (3x E->E)\n"
+        f"📋 لوحة عداد وميزان السجل (شوط 1 = 6)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"✅ فزنا: {wins}\n"
-        f"❌ خسرنا: {losses}\n"
-        f"📊 إجمالي الإشارات: {total} | نسبة النجاح: {win_rate}\n"
-        f"🔁 ستريك زوجي زوجي الحالي: {ee_streak}/{EE_STREAK_TRIGGER}\n"
-        f"🎯 إشارة قيد المتابعة: {active_text}\n"
-        f"🕒 التحديث: {now_str}"
+        f"✅ فزنا: {wins} | ❌ خسرنا: {losses}\n"
+        f"📊 الإجمالي: {total} | نسبة النجاح: {win_rate}\n"
+        f"🔥 ستريك الفوز الحالي: {win_streak} | 🏆 أقصى ستريك فوز: {max_win_streak}\n"
+        f"❄️ ستريك الخسارة الحالي: {loss_streak} | 💥 أقصى ستريك خسارة: {max_loss_streak}\n"
+        f"🎯 مرات تحقق (شوط 1 = 6): {h1_six_count}\n"
+        f"🕒 إشارة قيد المتابعة: {active_text}\n"
+        f"⏱️ التحديث: {now_str}"
     )
 
 
@@ -424,48 +451,87 @@ def ensure_signal_tracker(state: dict) -> dict:
     st = state.get("signal_tracker")
     if not isinstance(st, dict):
         st = {}
-    st.setdefault("ee_streak", 0)
     st.setdefault("active_signal", None)
     st.setdefault("awaiting_next_match_for_signal", False)
+    st.setdefault("pending_h1_score", "-")
     st.setdefault("wins", 0)
     st.setdefault("losses", 0)
+    st.setdefault("win_streak", 0)
+    st.setdefault("loss_streak", 0)
+    st.setdefault("max_win_streak", 0)
+    st.setdefault("max_loss_streak", 0)
+    st.setdefault("h1_six_triggers_count", 0)
     st.setdefault("history", [])
     st.setdefault("last_dashboard_ts", 0.0)
     state["signal_tracker"] = st
     return st
 
 
-def pick_next_target_match(live_matches: dict[str, dict], candidates: list[dict], active_signal: dict | None) -> dict | None:
-    active_gid = str(active_signal.get("target_game_id")) if isinstance(active_signal, dict) and active_signal.get("target_game_id") else None
+def pick_next_target_match(
+    live_matches: dict[str, dict],
+    candidates: list[dict],
+    active_signal: dict | None,
+    exclude_ids: set[str] | None = None,
+) -> dict | None:
+    excluded = set(exclude_ids or set())
+    if isinstance(active_signal, dict) and active_signal.get("target_game_id"):
+        excluded.add(str(active_signal["target_game_id"]))
+
+    # يلتقط أول مباراة تالية مباشرة في القائمة فور ظهورها دون تخطيها إلى مباراة أبعد
     for c in candidates:
-        if active_gid and c["id"] == active_gid:
-            continue
-        if c["id"] not in live_matches:
-            return c
-    for c in candidates:
-        if active_gid and c["id"] == active_gid:
+        cid = str(c.get("id") or "")
+        if not cid or cid in excluded:
             continue
         return c
+
+    for gid, rec in live_matches.items():
+        if gid and gid not in excluded and not rec.get("is_finished"):
+            return {
+                "id": gid,
+                "opp1": rec.get("opp1") or "Team1",
+                "opp2": rec.get("opp2") or "Team2",
+                "label": f"{rec.get('opp1') or 'Team1'} vs {rec.get('opp2') or 'Team2'}",
+            }
     return None
 
 
-def handle_signal_on_finished_match(state: dict, finished_match: dict, live_matches: dict[str, dict], candidates: list[dict]) -> None:
+def handle_signal_on_finished_match(
+    state: dict,
+    finished_match: dict,
+    live_matches: dict[str, dict],
+    candidates: list[dict],
+    posted_ids: set[str] | None = None,
+) -> None:
     st = ensure_signal_tracker(state)
     gid = str(finished_match.get("id") or "")
-    pat = str(finished_match.get("pattern") or "")
+    excluded_ids: set[str] = set(posted_ids or set())
+    if gid:
+        excluded_ids.add(gid)
 
     active = st.get("active_signal")
-    if isinstance(active, dict) and active.get("target_game_id") == gid:
-        won = pat == "O->O"
+    if isinstance(active, dict) and active.get("target_game_id") == gid and gid:
+        won = is_strategy_win(finished_match)
         if won:
             st["wins"] = int(st.get("wins") or 0) + 1
+            st["win_streak"] = int(st.get("win_streak") or 0) + 1
+            st["loss_streak"] = 0
+            if st["win_streak"] > int(st.get("max_win_streak") or 0):
+                st["max_win_streak"] = st["win_streak"]
         else:
             st["losses"] = int(st.get("losses") or 0) + 1
+            st["loss_streak"] = int(st.get("loss_streak") or 0) + 1
+            st["win_streak"] = 0
+            if st["loss_streak"] > int(st.get("max_loss_streak") or 0):
+                st["max_loss_streak"] = st["loss_streak"]
 
         active["wins_after"] = st["wins"]
         active["losses_after"] = st["losses"]
+        active["win_streak_after"] = st["win_streak"]
+        active["loss_streak_after"] = st["loss_streak"]
+        active["max_win_streak_after"] = st["max_win_streak"]
+        active["max_loss_streak_after"] = st["max_loss_streak"]
         active["result"] = "WIN" if won else "LOSS"
-        active["actual_pattern"] = pat
+        active["actual_pattern"] = str(finished_match.get("pattern") or "")
         active["settled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         history = list(st.get("history") or [])
@@ -473,46 +539,43 @@ def handle_signal_on_finished_match(state: dict, finished_match: dict, live_matc
         st["history"] = history[-200:]
         st["active_signal"] = None
 
-        tg_send_message(format_signal_settlement(active, finished_match, won))
+        tg_send_message(format_signal_settlement(active, finished_match, won, st))
 
-    if pat == "E->E":
-        st["ee_streak"] = int(st.get("ee_streak") or 0) + 1
-    else:
-        st["ee_streak"] = 0
-
-    if int(st.get("ee_streak") or 0) >= EE_STREAK_TRIGGER and not st.get("active_signal"):
-        streak_reached = int(st["ee_streak"])
-        st["ee_streak"] = 0
-        target = pick_next_target_match(live_matches, candidates, None)
-        if target:
-            sig = {
-                "target_game_id": target["id"],
-                "target_match_name": target["label"],
-                "streak_triggered": streak_reached,
-                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "status": "ACTIVE",
-            }
-            st["active_signal"] = sig
-            st["awaiting_next_match_for_signal"] = False
-            tg_send_message(format_signal_alert(target["label"], streak_reached))
-        else:
-            st["awaiting_next_match_for_signal"] = True
-            st["pending_streak_count"] = streak_reached
+    h1_sum = h1_total_goals(finished_match) if gid else None
+    if h1_sum == SIGNAL_H1_GOALS_SUM:
+        st["h1_six_triggers_count"] = int(st.get("h1_six_triggers_count") or 0) + 1
+        h1_disp = format_colon_score(finished_match.get("h1"))
+        if not st.get("active_signal"):
+            target = pick_next_target_match(live_matches, candidates, None, excluded_ids)
+            if target:
+                sig = {
+                    "target_game_id": target["id"],
+                    "target_match_name": target["label"],
+                    "trigger_h1_score": h1_disp,
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "status": "ACTIVE",
+                }
+                st["active_signal"] = sig
+                st["awaiting_next_match_for_signal"] = False
+                tg_send_message(format_signal_alert(target["label"], h1_disp))
+            else:
+                st["awaiting_next_match_for_signal"] = True
+                st["pending_h1_score"] = h1_disp
 
     elif st.get("awaiting_next_match_for_signal") and not st.get("active_signal"):
-        target = pick_next_target_match(live_matches, candidates, None)
+        target = pick_next_target_match(live_matches, candidates, None, excluded_ids)
         if target:
-            streak_reached = int(st.get("pending_streak_count") or EE_STREAK_TRIGGER)
+            h1_disp = str(st.get("pending_h1_score") or "-")
             sig = {
                 "target_game_id": target["id"],
                 "target_match_name": target["label"],
-                "streak_triggered": streak_reached,
+                "trigger_h1_score": h1_disp,
                 "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "status": "ACTIVE",
             }
             st["active_signal"] = sig
             st["awaiting_next_match_for_signal"] = False
-            tg_send_message(format_signal_alert(target["label"], streak_reached))
+            tg_send_message(format_signal_alert(target["label"], h1_disp))
 
 
 def maybe_send_periodic_dashboard(state: dict, now_ts: float | None = None) -> None:
@@ -619,10 +682,10 @@ def sync_cycle(cookie: str, state: dict) -> None:
             last_seen_live.pop(gid, None)
 
     for fin_match in newly_finished:
-        handle_signal_on_finished_match(state, fin_match, live_matches, candidates)
+        handle_signal_on_finished_match(state, fin_match, live_matches, candidates, posted_ids)
 
     if state["signal_tracker"].get("awaiting_next_match_for_signal") and not state["signal_tracker"].get("active_signal"):
-        handle_signal_on_finished_match(state, {}, live_matches, candidates)
+        handle_signal_on_finished_match(state, {}, live_matches, candidates, posted_ids)
 
     maybe_send_periodic_dashboard(state)
 
@@ -633,7 +696,8 @@ def sync_cycle(cookie: str, state: dict) -> None:
     st = state["signal_tracker"]
     print(
         f"[{datetime.now().strftime('%H:%M:%S')}] Live now: {len(live_matches)} | Finished sent: {len(posted_ids)} | "
-        f"EE streak: {st.get('ee_streak', 0)} | Signals W/L: {st.get('wins', 0)}/{st.get('losses', 0)}"
+        f"Max W/L streak: {st.get('max_win_streak', 0)}/{st.get('max_loss_streak', 0)} | "
+        f"Signals W/L: {st.get('wins', 0)}/{st.get('losses', 0)}"
     )
 
 
