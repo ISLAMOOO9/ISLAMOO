@@ -203,21 +203,23 @@ def normalize_market_item(raw: dict, group_id=None) -> dict:
     g_code = raw.get("G") if "G" in raw else (raw.get("groupId") if "groupId" in raw else group_id)
     p_val = raw.get("P") if "P" in raw else raw.get("parameter")
     coef = raw.get("C") if "C" in raw else raw.get("cf")
+    blocked = bool(raw.get("blocked") or raw.get("B"))
     return {
         "T": t_code,
         "G": g_code,
         "P": p_val,
         "C": coef,
+        "blocked": blocked,
         "eventParams": raw.get("eventParams"),
     }
 
 
-def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
+def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
+    """يلتقط ويسمي أي خيار متاح ديناميكياً حسب وجوده الفعلي في المباراة."""
     t_code = item.get("T")
     g_code = item.get("G")
     p_val = item.get("P")
 
-    # 1) Correct Score
     exact = parse_exact_score_from_item(item)
     if exact or t_code == 731 or g_code == 136:
         if exact:
@@ -227,15 +229,13 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
                 "s2": exact[1],
             }
 
-    # 2) 1x2
     if t_code == 1:
-        return f"1x2 - {opp1}", {"kind": "1x2", "side": 1}
+        return opp1, {"kind": "1x2", "side": 1}
     if t_code == 2:
-        return "1x2 - X", {"kind": "1x2", "side": 0}
+        return "X", {"kind": "1x2", "side": 0}
     if t_code == 3:
-        return f"1x2 - {opp2}", {"kind": "1x2", "side": 2}
+        return opp2, {"kind": "1x2", "side": 2}
 
-    # 3) Main Series Outcome (5 Shots) / group 1094
     if g_code == 1094 or t_code in (2210, 2211, 2212):
         if t_code == 2210:
             return f"After 5 Penalties - {opp1}", {"kind": "series5", "outcome": "1"}
@@ -244,7 +244,6 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
         if t_code == 2212:
             return f"After 5 Penalties - {opp2}", {"kind": "series5", "outcome": "2"}
 
-    # 4) Handicap
     if t_code in (7, 8) and p_val is not None:
         try:
             line_num = float(p_val)
@@ -259,16 +258,15 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
         except (ValueError, TypeError):
             pass
 
-    # 5) Total / Total 1 / Total 2 (Over / Under)
     if t_code in (9, 10, 15, 16, 17, 18, 11273, 11274) and p_val is not None:
         try:
             line_num = float(p_val)
             if t_code in (9, 10):
                 scope, prefix, is_over = "total", "Total", (t_code == 9)
             elif t_code in (15, 16, 11273):
-                scope, prefix, is_over = "t1", f"Total 1 ({opp1})", (t_code in (15, 11273))
+                scope, prefix, is_over = "t1", "Individual Total 1", (t_code in (15, 11273))
             else:
-                scope, prefix, is_over = "t2", f"Total 2 ({opp2})", (t_code in (17, 11274))
+                scope, prefix, is_over = "t2", "Individual Total 2", (t_code in (17, 11274))
 
             direction = "Over" if is_over else "Under"
             return f"{prefix} {direction} {line_num:g}", {
@@ -280,10 +278,9 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
         except (ValueError, TypeError):
             pass
 
-    # 6) Both Teams To Score (X Or More - Yes / No)
     if t_code in (11, 12) and p_val is not None:
         try:
-            min_goals = int(float(p_val))
+            min_goals = int(round(float(p_val)))
             ans = "Yes" if t_code == 11 else "No"
             return f"Each Team To Score {min_goals} Or More - {ans}", {
                 "kind": "btts_min",
@@ -293,7 +290,6 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
         except (ValueError, TypeError):
             pass
 
-    # 7) Even / Odd
     if t_code in (13, 14, 182, 183):
         is_even = t_code in (14, 183)
         return ("Total Even - Yes" if is_even else "Total Even - No"), {
@@ -301,7 +297,6 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
             "even": is_even,
         }
 
-    # 8) Win To Nil (groupId 2866 -> Team 1, groupId 2867 -> Team 2)
     if g_code == 2866 or t_code in (200, 205):
         is_yes = t_code == 200
         return f"{opp1} To Win To Nil - {'Yes' if is_yes else 'No'}", {
@@ -317,59 +312,54 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
             "yes": is_yes,
         }
 
-    # 9) Extra Penalties
     if t_code in (25, 26, 2511, 2512):
         is_yes = t_code in (25, 2511)
-        return ("Extra Penalties - Yes" if is_yes else "Extra Penalties - No"), {
+        return f"Extra Penalties - {'Yes' if is_yes else 'No'}", {
             "kind": "extra_penalties",
             "yes": is_yes,
         }
 
-    # 10) Penalty Shootout (groupId 776 -> T=1422/1423 Team 1, T=1424/1425 Team 2)
-    if g_code == 776 and t_code in (1422, 1423, 1424, 1425):
-        p_num = str(p_val).strip() if p_val not in (None, "") else "?"
-        if t_code in (1422, 1423):
-            is_yes = t_code == 1422
-            return f"{opp1} Penalty #{p_num} - {'Yes' if is_yes else 'No'}", {
-                "kind": "penalty_shot",
-                "side": 1,
-                "shot": p_num,
-                "yes": is_yes,
-            }
-        is_yes = t_code == 1424
-        return f"{opp2} Penalty #{p_num} - {'Yes' if is_yes else 'No'}", {
-            "kind": "penalty_shot",
-            "side": 2,
-            "shot": p_num,
-            "yes": is_yes,
-        }
-
-    # 11) Penalty Total / Lines (groupId 50 -> T=4118 Over, T=4119 Under)
     if g_code == 50 and t_code in (4118, 4119) and p_val is not None:
         try:
             line_num = float(p_val)
             is_over = t_code == 4118
-            direction = "Over" if is_over else "Under"
-            return f"Penalty Market {direction} {line_num:g}", {
-                "kind": "total",
-                "scope": "total",
+            return f"Total Unconverted Penalties {'Over' if is_over else 'Under'} {line_num:g}", {
+                "kind": "unconverted_total",
                 "over": is_over,
                 "line": line_num,
             }
         except (ValueError, TypeError):
             pass
 
-    # 12) First Unconverted Penalty (groupId 11146 -> T=15627 / T=15628)
     if g_code == 11146 and t_code in (15627, 15628):
-        is_yes = t_code == 15627
-        return f"First Unconverted Penalty - {'Yes' if is_yes else 'No'}", {
+        team_name = opp1 if t_code == 15627 else opp2
+        return f"First Unconverted Penalty - {team_name}", {
             "kind": "first_unconverted",
+            "side": 1 if t_code == 15627 else 2,
+        }
+
+    if g_code == 776 and t_code in (1422, 1423, 1424, 1425) and p_val is not None:
+        shot_num = str(p_val).strip()
+        if t_code in (1422, 1423):
+            is_yes = t_code == 1422
+            return f"{opp1} To Score Its {shot_num} Penalty - {'Yes' if is_yes else 'No'}", {
+                "kind": "penalty_shot",
+                "side": 1,
+                "shot": shot_num,
+                "yes": is_yes,
+            }
+        is_yes = t_code == 1424
+        return f"{opp2} To Score Its {shot_num} Penalty - {'Yes' if is_yes else 'No'}", {
+            "kind": "penalty_shot",
+            "side": 2,
+            "shot": shot_num,
             "yes": is_yes,
         }
 
+    # أي خيار جديد يضيفه الموقع يُلتقط ويُسمّى بوضوح دون حذفه
     p_part = f" ({p_val})" if p_val not in (None, "") else ""
-    return f"Market [T={t_code}|G={g_code}]{p_part}", {
-        "kind": "unknown",
+    return f"Option T={t_code} G={g_code}{p_part}", {
+        "kind": "dynamic",
         "T": t_code,
         "G": g_code,
         "P": p_val,
@@ -408,6 +398,7 @@ def collect_raw_market_items(g: dict, ev_json: dict | None = None) -> list[dict]
 
 
 def extract_all_prematch_bets(g: dict, ev_json: dict | None = None) -> list[dict]:
+    """يلتقط كل الخيارات والأسواق المتاحة وغير المقفولة قبل بداية المباراة فقط."""
     if not is_prematch(g):
         return []
 
@@ -419,6 +410,8 @@ def extract_all_prematch_bets(g: dict, ev_json: dict | None = None) -> list[dict
     seen_keys: set[str] = set()
 
     for it in raw_items:
+        if it.get("blocked"):
+            continue
         coef = it.get("C")
         if not isinstance(coef, (int, float)) or float(coef) <= 1.0:
             continue
@@ -433,12 +426,9 @@ def extract_all_prematch_bets(g: dict, ev_json: dict | None = None) -> list[dict
             continue
         seen_keys.add(uniq)
 
-        label, meta = format_market_label(it, opp1, opp2)
+        label, meta = build_dynamic_market_label(it, opp1, opp2)
         bets.append({
             "key": uniq,
-            "T": t_code,
-            "G": g_code,
-            "P": p_val,
             "label": label,
             "meta": meta,
             "odd": round(float(coef), 2),
