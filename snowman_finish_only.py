@@ -217,7 +217,7 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
     g_code = item.get("G")
     p_val = item.get("P")
 
-    # 1) Correct Score (خصوصاً type 731 أو groupId 136)
+    # 1) Correct Score
     exact = parse_exact_score_from_item(item)
     if exact or t_code == 731 or g_code == 136:
         if exact:
@@ -235,7 +235,7 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
     if t_code == 3:
         return f"1x2 - {opp2}", {"kind": "1x2", "side": 2}
 
-    # 3) Main Series / 3-way group 1094
+    # 3) Main Series Outcome (5 Shots) / group 1094
     if g_code == 1094 or t_code in (2210, 2211, 2212):
         if t_code == 2210:
             return f"After 5 Penalties - {opp1}", {"kind": "series5", "outcome": "1"}
@@ -280,7 +280,7 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
         except (ValueError, TypeError):
             pass
 
-    # 6) Both Teams To Score / Team goals threshold
+    # 6) Both Teams To Score (X Or More - Yes / No)
     if t_code in (11, 12) and p_val is not None:
         try:
             min_goals = int(float(p_val))
@@ -301,11 +301,69 @@ def format_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
             "even": is_even,
         }
 
-    # 8) Extra Penalties
+    # 8) Win To Nil (groupId 2866 -> Team 1, groupId 2867 -> Team 2)
+    if g_code == 2866 or t_code in (200, 205):
+        is_yes = t_code == 200
+        return f"{opp1} To Win To Nil - {'Yes' if is_yes else 'No'}", {
+            "kind": "win_to_nil",
+            "side": 1,
+            "yes": is_yes,
+        }
+    if g_code == 2867 or t_code in (195, 210):
+        is_yes = t_code == 195
+        return f"{opp2} To Win To Nil - {'Yes' if is_yes else 'No'}", {
+            "kind": "win_to_nil",
+            "side": 2,
+            "yes": is_yes,
+        }
+
+    # 9) Extra Penalties
     if t_code in (25, 26, 2511, 2512):
         is_yes = t_code in (25, 2511)
         return ("Extra Penalties - Yes" if is_yes else "Extra Penalties - No"), {
             "kind": "extra_penalties",
+            "yes": is_yes,
+        }
+
+    # 10) Penalty Shootout (groupId 776 -> T=1422/1423 Team 1, T=1424/1425 Team 2)
+    if g_code == 776 and t_code in (1422, 1423, 1424, 1425):
+        p_num = str(p_val).strip() if p_val not in (None, "") else "?"
+        if t_code in (1422, 1423):
+            is_yes = t_code == 1422
+            return f"{opp1} Penalty #{p_num} - {'Yes' if is_yes else 'No'}", {
+                "kind": "penalty_shot",
+                "side": 1,
+                "shot": p_num,
+                "yes": is_yes,
+            }
+        is_yes = t_code == 1424
+        return f"{opp2} Penalty #{p_num} - {'Yes' if is_yes else 'No'}", {
+            "kind": "penalty_shot",
+            "side": 2,
+            "shot": p_num,
+            "yes": is_yes,
+        }
+
+    # 11) Penalty Total / Lines (groupId 50 -> T=4118 Over, T=4119 Under)
+    if g_code == 50 and t_code in (4118, 4119) and p_val is not None:
+        try:
+            line_num = float(p_val)
+            is_over = t_code == 4118
+            direction = "Over" if is_over else "Under"
+            return f"Penalty Market {direction} {line_num:g}", {
+                "kind": "total",
+                "scope": "total",
+                "over": is_over,
+                "line": line_num,
+            }
+        except (ValueError, TypeError):
+            pass
+
+    # 12) First Unconverted Penalty (groupId 11146 -> T=15627 / T=15628)
+    if g_code == 11146 and t_code in (15627, 15628):
+        is_yes = t_code == 15627
+        return f"First Unconverted Penalty - {'Yes' if is_yes else 'No'}", {
+            "kind": "first_unconverted",
             "yes": is_yes,
         }
 
@@ -470,6 +528,12 @@ def evaluate_bet(bet: dict, s1: int, s2: int) -> bool | None:
     if kind == "even_odd":
         is_even = (total_goals % 2) == 0
         return is_even if bool(meta.get("even", True)) else (not is_even)
+
+    if kind == "win_to_nil":
+        side = meta.get("side")
+        yes = bool(meta.get("yes", True))
+        won = ((s1 > s2) and (s2 == 0)) if side == 1 else ((s2 > s1) and (s1 == 0))
+        return won if yes else (not won)
 
     if kind == "extra_penalties":
         extended = (s1 > 5) or (s2 > 5)
