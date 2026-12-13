@@ -3,6 +3,7 @@ import os
 import re
 import time
 from datetime import datetime
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -517,7 +518,6 @@ def _extract_after5_from_ps(ps_val: Any) -> tuple[int | None, int | None]:
     """يستخرج نتيجة بعد 5 ركلات من PS الخاص بـ CoinPlay."""
     if not isinstance(ps_val, list) or not ps_val:
         return None, None
-    # غالباً العنصر الخامس (index 4) يمثل نهاية أول 5 ركلات؛ إن لم يوجد نأخذ آخر عنصر متوفر
     target = ps_val[4] if len(ps_val) >= 5 else ps_val[-1]
     if isinstance(target, dict):
         p1 = _to_int_safe(target.get("S1"))
