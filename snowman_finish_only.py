@@ -22,7 +22,7 @@ STATE_FILE = "fifa18_penalty_state.json"
 COOKIE_FILE = "coinplay_cookie.txt"
 
 POLL_INTERVAL_SECONDS = 5
-MISSING_CYCLES_TO_FINISH = 4
+MISSING_CYCLES_TO_FINISH = 3
 
 TG_BOT_TOKEN = os.environ.get(
     "TG_BOT_TOKEN",
@@ -118,7 +118,7 @@ def http_get_json(url: str, headers: dict | None = None) -> dict | None:
                 return resp.json()
             except Exception:
                 if attempt == 0:
-                    time.sleep(0.6)
+                    time.sleep(0.5)
                     continue
                 return None
 
@@ -141,7 +141,7 @@ def http_post_json(url: str, payload: dict) -> dict | None:
                 return resp.json()
             except Exception:
                 if attempt == 0:
-                    time.sleep(0.6)
+                    time.sleep(0.5)
                     continue
                 return None
 
@@ -151,190 +151,3 @@ def http_post_json(url: str, payload: dict) -> dict | None:
         with urlopen(req, timeout=15) as res:
             return json.loads(res.read().decode("utf-8", errors="replace"))
     except (HTTPError, URLError, json.JSONDecodeError, Exception):
-        return None
-
-
-def tg_send_message(text: str) -> None:
-    if not TG_BOT_TOKEN or not CHANNEL_ID:
-        return
-    http_post_json(
-        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-        {
-            "chat_id": str(CHANNEL_ID),
-            "text": text,
-            "disable_web_page_preview": True,
-        },
-    )
-
-
-def is_prematch(g: dict) -> bool:
-    sc = g.get("SC") if isinstance(g.get("SC"), dict) else {}
-    ps = sc.get("PS") if isinstance(sc.get("PS"), list) else []
-    fs = sc.get("FS") if isinstance(sc.get("FS"), dict) else {}
-    info_txt = str(sc.get("I") or "")
-    sls_txt = str(sc.get("SLS") or "")
-    has_score = ("S1" in fs and "S2" in fs) or len(ps) > 0
-
-    if not has_score and ("قبل" in info_txt or "يبدأ بعد" in sls_txt):
-        return True
-    return not has_score and int(sc.get("CP") or 0) == 0
-
-
-def parse_exact_score_from_item(item: dict) -> tuple[int, int] | None:
-    ev_params = item.get("eventParams")
-    if isinstance(ev_params, dict) and isinstance(ev_params.get("params"), list):
-        p_list = ev_params["params"]
-        if len(p_list) == 2:
-            s1_txt = str(p_list[0]).strip().strip("()")
-            s2_txt = str(p_list[1]).strip().strip("()")
-            if s1_txt.isdigit() and s2_txt.isdigit():
-                return int(s1_txt), int(s2_txt)
-
-    p_val = item.get("P") if "P" in item else item.get("parameter")
-    if p_val is not None:
-        m = re.match(r"^\s*(\d+)\s*[-:]\s*(\d+)\s*$", str(p_val).strip())
-        if m:
-            return int(m.group(1)), int(m.group(2))
-    return None
-
-
-def normalize_market_item(raw: dict, group_id=None) -> dict:
-    t_code = raw.get("T") if "T" in raw else raw.get("type")
-    g_code = raw.get("G") if "G" in raw else (raw.get("groupId") if "groupId" in raw else group_id)
-    p_val = raw.get("P") if "P" in raw else raw.get("parameter")
-    coef = raw.get("C") if "C" in raw else raw.get("cf")
-    blocked = bool(raw.get("blocked") or raw.get("B"))
-    return {
-        "T": t_code,
-        "G": g_code,
-        "P": p_val,
-        "C": coef,
-        "blocked": blocked,
-        "eventParams": raw.get("eventParams"),
-    }
-
-
-def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
-    t_code = item.get("T")
-    g_code = item.get("G")
-    p_val = item.get("P")
-
-    exact = parse_exact_score_from_item(item)
-    if exact or t_code == 731 or g_code == 136:
-        if exact:
-            return f"Correct Score {exact[0]}-{exact[1]}", {
-                "kind": "exact_score",
-                "s1": exact[0],
-                "s2": exact[1],
-            }
-
-    if t_code == 1:
-        return opp1, {"kind": "1x2", "side": 1}
-    if t_code == 2:
-        return "X", {"kind": "1x2", "side": 0}
-    if t_code == 3:
-        return opp2, {"kind": "1x2", "side": 2}
-
-    if g_code == 1094 or t_code in (2210, 2211, 2212):
-        if t_code == 2210:
-            return f"After 5 Penalties - {opp1}", {"kind": "series5", "outcome": "1"}
-        if t_code == 2211:
-            return "After 5 Penalties - X", {"kind": "series5", "outcome": "X"}
-        if t_code == 2212:
-            return f"After 5 Penalties - {opp2}", {"kind": "series5", "outcome": "2"}
-
-    if t_code in (7, 8) and p_val is not None:
-        try:
-            line_num = float(p_val)
-            side = 1 if t_code == 7 else 2
-            team_name = opp1 if side == 1 else opp2
-            sign_str = f"+{line_num:g}" if line_num > 0 else f"{line_num:g}"
-            return f"Handicap {team_name} ({sign_str})", {
-                "kind": "handicap",
-                "side": side,
-                "line": line_num,
-            }
-        except (ValueError, TypeError):
-            pass
-
-    if t_code in (9, 10, 15, 16, 17, 18, 11273, 11274) and p_val is not None:
-        try:
-            line_num = float(p_val)
-            if t_code in (9, 10):
-                scope, prefix, is_over = "total", "Total", (t_code == 9)
-            elif t_code in (15, 16, 11273):
-                scope, prefix, is_over = "t1", "Individual Total 1", (t_code in (15, 11273))
-            else:
-                scope, prefix, is_over = "t2", "Individual Total 2", (t_code in (17, 11274))
-
-            direction = "Over" if is_over else "Under"
-            return f"{prefix} {direction} {line_num:g}", {
-                "kind": "total",
-                "scope": scope,
-                "over": is_over,
-                "line": line_num,
-            }
-        except (ValueError, TypeError):
-            pass
-
-    if t_code in (11, 12) and p_val is not None:
-        try:
-            min_goals = int(round(float(p_val)))
-            ans = "Yes" if t_code == 11 else "No"
-            return f"Each Team To Score {min_goals} Or More - {ans}", {
-                "kind": "btts_min",
-                "min_goals": min_goals,
-                "yes": t_code == 11,
-            }
-        except (ValueError, TypeError):
-            pass
-
-    if t_code in (13, 14, 182, 183):
-        is_even = t_code in (14, 183)
-        return ("Total Even - Yes" if is_even else "Total Even - No"), {
-            "kind": "even_odd",
-            "even": is_even,
-        }
-
-    if g_code == 2866 or t_code in (200, 205):
-        is_yes = t_code == 200
-        return f"{opp1} To Win To Nil - {'Yes' if is_yes else 'No'}", {
-            "kind": "win_to_nil",
-            "side": 1,
-            "yes": is_yes,
-        }
-    if g_code == 2867 or t_code in (195, 210):
-        is_yes = t_code == 195
-        return f"{opp2} To Win To Nil - {'Yes' if is_yes else 'No'}", {
-            "kind": "win_to_nil",
-            "side": 2,
-            "yes": is_yes,
-        }
-
-    if t_code in (25, 26, 2511, 2512):
-        is_yes = t_code in (25, 2511)
-        return f"Extra Penalties - {'Yes' if is_yes else 'No'}", {
-            "kind": "extra_penalties",
-            "yes": is_yes,
-        }
-
-    if g_code == 50 and t_code in (4118, 4119) and p_val is not None:
-        try:
-            line_num = float(p_val)
-            is_over = t_code == 4118
-            return f"Total Unconverted Penalties {'Over' if is_over else 'Under'} {line_num:g}", {
-                "kind": "unconverted_total",
-                "over": is_over,
-                "line": line_num,
-            }
-        except (ValueError, TypeError):
-            pass
-
-    if g_code == 11146 and t_code in (15627, 15628):
-        team_name = opp1 if t_code == 15627 else opp2
-        return f"First Unconverted Penalty - {team_name}", {
-            "kind": "first_unconverted",
-            "side": 1 if t_code == 15627 else 2,
-        }
-
-    if g_code == 776 and t_code in (1422, 1423, 1424,
