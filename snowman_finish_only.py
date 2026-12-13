@@ -11,18 +11,18 @@ CHAMP_ID = "1939256"
 
 FEED_PATH = (
     f"/service-api/LiveFeed/Get1x2_VZip"
-    f"?sports=85&champs={CHAMP_ID}&count=50&lng=ar_AE&gr=518&mode=4&country=8&partner=288&getEmpty=true"
+    f"?sports=85&champs={CHAMP_ID}&count=50&lng=en_GB&gr=518&mode=4&country=8&partner=288&getEmpty=true"
 )
 EVENTS_PATH_TMPL = (
     "/service-api/main-live-feed/v3/gameEvents"
-    "?cfView=3&countEvents=250&country=8&fcountry=8&gameId={game_id}&gr=518&lng=ar_AE&ref=288"
+    "?cfView=3&countEvents=250&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en_GB&ref=288"
 )
 
 STATE_FILE = "fifa18_penalty_state.json"
 COOKIE_FILE = "coinplay_cookie.txt"
 
 POLL_INTERVAL_SECONDS = 5
-MISSING_CYCLES_TO_FINISH = 3
+MISSING_CYCLES_TO_FINISH = 2
 
 TG_BOT_TOKEN = os.environ.get(
     "TG_BOT_TOKEN",
@@ -34,24 +34,24 @@ CHANNEL_ID = os.environ.get(
 ).strip()
 
 EMBEDDED_COOKIE = (
-    "typeBetNames=full; coefview=0; lng=ar; flaglng=ar; "
+    "typeBetNames=full; coefview=0; "
     "_ga=GA1.1.900544651.1795307418; _ym_uid=1795307421848430833; "
     "_ym_d=1795307421; _gcl_au=1.1.1761369671.1795307421; "
-    "right_side=right; application_locale=ar_EG; "
     "__user_id=uid-3588082060.5633251995; uplifto_vid=bc4e979f-5c2c-4154-848f-c8bc6d0cde04; "
     "_cs_c=0; _fbp=fb.1.1795307428998.526040968895882046.AQYAAQMC; "
     "che_g=9d93f746-63b5-e11c-dafd-173635432a3f; "
     "sh.session.id=c374ca03-1c79-4971-94e8-2583df8e67f9; "
-    "uhash=f3119d1287129a02981a549d3eac17f7; cur=USDT; "
-    "firstAuthRedirect=1; afterRegistration=10; "
+    "cur=USDT; afterRegistration=10; "
     "fatman_uuid=f1f6e6b2-fa52-4067-8cb9-7ca642994ccb; "
-    "platform_type=desktop; v3fr=1; "
-    "SESSION=97c7dd12b9aa5539d85fa48a2d5264c6; "
-    "visit=1-fa5a37477ef0e3df52e838cff953e0dc; "
-    "fast_coupon=true; completed_user_settings=true; tzo=0; unfixedRight=1; "
-    "hdt=Tu8nJWElI5duPEAkNaYbtpU6MnjWx9ZrI3%2BViGhZ9nd0SyjOyuiKkvSvk31PS6rrdq8X7WKVkV488Cm%2FA5l1LhXk8IpDc3usUSg45WjKAsZmOb9icHs6R3kqoTYBkBu4Ucm5XfSGY4qT54jn8sssnnZT30GN3EM3cuDPr86JB60whuoq93TnDCSR38kk%2BYzTuPzSeGZWwZFAK%2FOmE7h6KY0CsXNoDVXk%2B7a5oPLAkqBPJJCeyQin5%2Fk4qTa3ffeF1SYqLzspdv4nnqcfrmfVR4Efr4zt3TDNCw5dbXsVcweRZ22pRakWlWDQ4pbGEgO8iv5crlr55infUoTzb3r1gZa63JQ%3D; "
-    "PAY_SESSION=890cde61b8172f5a1e0ea5fbe0817e7c; _ym_isad=2; mdd=0; ggru=160; "
-    "leftMenuClosedGroupsId=%5B%5D; _glhf=1796096172"
+    "right_side=right; uhash=ba2da71fcc9dc87ec4898eab0c703e44; "
+    "firstAuthRedirect=1; application_locale=ar; fast_coupon=true; "
+    "platform_type=desktop; v3fr=1; _ym_isad=2; mdd=0; "
+    "visit=1-d6693b99b755813abe8654508717adce; "
+    "SESSION=0e18b7d011f6921be0a2a4bb40b3d944; "
+    "completed_user_settings=true; tzo=0; leftMenuClosedGroupsId=%5B%5D; "
+    "hdt=7k6aAdWGtGphyc2v37urhv%2B%2F0oOA9uZQwi0s3UIunGj0zVSh48fPSF0fIZ%2FrKJZ%2BP4%2FQ6%2BV9%2BQQZzA0Oi5pe%2B0BPi5rpbeRP0u12Z6l0otASA4e3DaloG2hMvYO8DGjBjVYU4ukUyKNvK2ccgnR3S9m613I%2FGX2vQeR2dSNh4Y45hMDnYfS9Y%2F6nwFRnaaTr1Ndm56q0E8SP1BsUNUq6L7UURdt2U8QU4kSYLxWLKW6mpTVs19BvShWXd6tzHB50iwAomwIyJdggb0YtBfhxcnSGK6L1%2Bq85bRXgNsE%2Bevb%2F8arrTmlHpJ8lL1c78nKjpgFrywTgOraBs%2FjabL8LTrfNraA%3D; "
+    "new_view_score=false; PAY_SESSION=2352b13eeb2a304650f80e674aa59ee6; "
+    "lng=en; flaglng=en; _glhf=1797146937"
 )
 
 DEFAULT_HEADERS = {
@@ -178,7 +178,35 @@ def _to_int_safe(val) -> int | None:
     return None
 
 
-def is_prematch(g: dict) -> bool:
+def _slugify(txt: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", (txt or "").strip().lower()).strip("-")
+    return s or "match"
+
+
+def get_events_game_id(g: dict) -> str:
+    for k in ("CI", "constId", "MG", "mainGameId", "I"):
+        if g.get(k) is not None and str(g.get(k)).strip():
+            return str(g.get(k)).strip()
+    return str(g.get("I"))
+
+
+def build_game_referer(g: dict, ev_id: str) -> str:
+    opp1 = str(g.get("O1E") or g.get("O1") or "").strip()
+    opp2 = str(g.get("O2E") or g.get("O2") or "").strip()
+    slug = _slugify(f"{opp1}-{opp2}") if (opp1 or opp2) else ""
+    if slug:
+        return f"https://coinplay.com/live/fifa/{CHAMP_ID}-fifa18-penalty/{ev_id}-{slug}"
+    return f"https://coinplay.com/live/fifa/{CHAMP_ID}-fifa18-penalty/"
+
+
+def fetch_game_events(ev_id: str, base_headers: dict, referer: str | None = None) -> dict | None:
+    hdrs = dict(base_headers)
+    if referer:
+        hdrs["Referer"] = referer
+    return http_get_json(f"{BASE_URL}{EVENTS_PATH_TMPL.format(game_id=ev_id)}", headers=hdrs)
+
+
+def is_prematch_feed(g: dict) -> bool:
     sc = g.get("SC") if isinstance(g.get("SC"), dict) else {}
     ps = sc.get("PS") if isinstance(sc.get("PS"), list) else []
     fs = sc.get("FS") if isinstance(sc.get("FS"), dict) else {}
@@ -186,9 +214,22 @@ def is_prematch(g: dict) -> bool:
     sls_txt = str(sc.get("SLS") or "")
     has_score = (_to_int_safe(fs.get("S1")) is not None and _to_int_safe(fs.get("S2")) is not None) or len(ps) > 0
 
-    if not has_score and ("قبل" in info_txt or "يبدأ بعد" in sls_txt):
+    if not has_score and ("قبل" in info_txt or "يبدأ بعد" in sls_txt or "pre-match" in info_txt.lower()):
         return True
     return not has_score and int(sc.get("CP") or 0) == 0
+
+
+def is_prematch_events(ev_json: dict | None) -> bool:
+    if not isinstance(ev_json, dict):
+        return False
+    if ev_json.get("isFinished") is True:
+        return False
+    if ev_json.get("nonStarted") is True:
+        return True
+    sc = ev_json.get("scores") if isinstance(ev_json.get("scores"), dict) else {}
+    info = str(sc.get("info") or "").lower()
+    sls = str(sc.get("statusLineStr") or "").lower()
+    return "pre-match" in info or "starting in" in sls or "قبل" in info or "يبدأ بعد" in sls
 
 
 def parse_exact_score_from_item(item: dict) -> tuple[int, int] | None:
@@ -443,7 +484,6 @@ def extract_bets_from_game(g: dict, ev_json: dict | None = None) -> list[dict]:
 
 
 def register_and_lock_bets(raw_list: list, headers: dict, state: dict) -> dict[str, dict]:
-    """يلتقط الخيارات المتاحة أثناء PreMatch ويجمّدها نهائياً بمجرد بدء اللعب."""
     registry: dict[str, dict] = dict(state.get("prematch_registry") or {})
 
     for g in raw_list:
@@ -457,25 +497,33 @@ def register_and_lock_bets(raw_list: list, headers: dict, state: dict) -> dict[s
 
         opp1 = str(g.get("O1E") or g.get("O1") or "Team1").strip()
         opp2 = str(g.get("O2E") or g.get("O2") or "Team2").strip()
-        pre = is_prematch(g)
+        ev_id = get_events_game_id(g)
+        ref = build_game_referer(g, ev_id)
+        pre_feed = is_prematch_feed(g)
 
         bets = existing.get("bets") or []
-        if pre or not bets:
-            ev_json = http_get_json(f"{BASE_URL}{EVENTS_PATH_TMPL.format(game_id=gid)}", headers=headers)
-            fresh = extract_bets_from_game(g, ev_json=ev_json)
-            if fresh:
-                bets = fresh
+        ev_json = None
+        if pre_feed or not bets:
+            ev_json = fetch_game_events(ev_id, headers, referer=ref)
+            if not (isinstance(ev_json, dict) and ev_json.get("isFinished") is True):
+                fresh = extract_bets_from_game(g, ev_json=ev_json)
+                if fresh:
+                    bets = fresh
             time.sleep(0.1)
+
+        pre_now = pre_feed or is_prematch_events(ev_json)
 
         registry[gid] = {
             "game_id": gid,
+            "ev_id": ev_id,
+            "referer": ref,
             "code_tag": extract_match_code_tag(g),
             "time_tag": extract_time_tag(g),
             "opp1": opp1,
             "opp2": opp2,
             "bets": bets,
             "captured_at": existing.get("captured_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "locked": not pre,
+            "locked": not pre_now,
         }
 
     state["prematch_registry"] = registry
@@ -567,13 +615,21 @@ def parse_match_score_and_status(g: dict) -> tuple[int | None, int | None, bool]
     return s1, s2, is_finished
 
 
-def extract_from_game_events(ev_json: dict) -> tuple[int | None, int | None, bool]:
+def extract_from_game_events(ev_json: dict) -> tuple[int | None, int | None, bool, bool]:
     if not isinstance(ev_json, dict):
-        return None, None, False
+        return None, None, False, False
+
+    non_started = is_prematch_events(ev_json)
     sc = ev_json.get("scores") if isinstance(ev_json.get("scores"), dict) else {}
 
     s1 = _to_int_safe(sc.get("scoreOpp1"))
     s2 = _to_int_safe(sc.get("scoreOpp2"))
+
+    detail = sc.get("fullScoreDetail") if isinstance(sc.get("fullScoreDetail"), dict) else {}
+    if s1 is None:
+        s1 = _to_int_safe(detail.get("scoreOpp1"))
+    if s2 is None:
+        s2 = _to_int_safe(detail.get("scoreOpp2"))
 
     for key in ("fullScore", "score", "currentScore"):
         txt = str(sc.get(key) or "").strip()
@@ -582,11 +638,20 @@ def extract_from_game_events(ev_json: dict) -> tuple[int | None, int | None, boo
             s1, s2 = int(m.group(1)), int(m.group(2))
             break
 
+    info_txt = str(sc.get("info") or "").lower()
     period_name = str(sc.get("currentPeriodName") or "").lower()
-    is_finished = bool(sc.get("isFinished")) or any(
-        k in period_name for k in ("full time", "full-time", "final", "finished", "ended", "انته", "نهاية")
+    game_status = _to_int_safe(sc.get("gameStatus"))
+
+    is_finished = (not non_started) and (
+        ev_json.get("isFinished") is True
+        or bool(sc.get("isFinished"))
+        or game_status == 1
+        or any(
+            k in f"{info_txt} {period_name}"
+            for k in ("game finished", "full time", "full-time", "final", "finished", "ended", "انته", "نهاية")
+        )
     )
-    return s1, s2, is_finished
+    return s1, s2, is_finished, non_started
 
 
 def extract_match_code_tag(g: dict) -> str:
@@ -673,7 +738,7 @@ def sync_once(cookie: str, state: dict) -> None:
 
     active_ids: set[str] = set()
     for g in raw_list:
-        if not isinstance(g, dict) or g.get("I") is None or is_prematch(g):
+        if not isinstance(g, dict) or g.get("I") is None:
             continue
         gid = str(g["I"])
         active_ids.add(gid)
@@ -683,18 +748,27 @@ def sync_once(cookie: str, state: dict) -> None:
         opp2 = str(g.get("O2E") or g.get("O2") or "Team2").strip()
         s1, s2, finished = parse_match_score_and_status(g)
 
-        ev_json = http_get_json(f"{BASE_URL}{EVENTS_PATH_TMPL.format(game_id=gid)}", headers=headers)
-        ev_s1, ev_s2, ev_finished = extract_from_game_events(ev_json or {})
+        reg_info = registry.get(gid) or {}
+        ev_id = str(reg_info.get("ev_id") or get_events_game_id(g))
+        ref = reg_info.get("referer") or build_game_referer(g, ev_id)
+
+        ev_json = fetch_game_events(ev_id, headers, referer=ref)
+        ev_s1, ev_s2, ev_finished, non_started = extract_from_game_events(ev_json or {})
+
+        if non_started:
+            continue
+
         if ev_s1 is not None and ev_s2 is not None:
             s1, s2 = ev_s1, ev_s2
         if ev_finished:
             finished = True
 
         prev = last_seen.get(gid, {})
-        reg_info = registry.get(gid, {})
 
         rec = {
             "id": gid,
+            "ev_id": ev_id,
+            "referer": ref,
             "code_tag": reg_info.get("code_tag") or prev.get("code_tag") or extract_match_code_tag(g),
             "time_tag": reg_info.get("time_tag") or prev.get("time_tag") or extract_time_tag(g),
             "opp1": reg_info.get("opp1") or opp1,
@@ -719,9 +793,10 @@ def sync_once(cookie: str, state: dict) -> None:
         missing[gid] = int(missing.get(gid) or 0) + 1
         if missing[gid] >= MISSING_CYCLES_TO_FINISH:
             if prev.get("s1") is None or prev.get("s2") is None:
-                ev_json = http_get_json(f"{BASE_URL}{EVENTS_PATH_TMPL.format(game_id=gid)}", headers=headers)
-                ev_s1, ev_s2, _ = extract_from_game_events(ev_json or {})
-                if ev_s1 is not None and ev_s2 is not None:
+                ev_id = str(prev.get("ev_id") or gid)
+                ev_json = fetch_game_events(ev_id, headers, referer=prev.get("referer"))
+                ev_s1, ev_s2, _, ev_non_started = extract_from_game_events(ev_json or {})
+                if not ev_non_started and ev_s1 is not None and ev_s2 is not None:
                     prev["s1"], prev["s2"] = ev_s1, ev_s2
             if prev.get("s1") is not None and prev.get("s2") is not None:
                 msg = format_match_message(prev)
