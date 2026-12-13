@@ -240,7 +240,6 @@ def extract_match_timestamp(g: dict, fallback: int | None = None) -> int:
 
 
 def _extract_after5_from_ps(ps_val: Any) -> tuple[int | None, int | None]:
-    """يستخرج نتيجة بعد 5 ركلات من PS الخاص بـ CoinPlay."""
     if not isinstance(ps_val, list) or not ps_val:
         return None, None
     target = ps_val[4] if len(ps_val) >= 5 else ps_val[-1]
@@ -592,12 +591,6 @@ def _prune_old_entries(state: dict) -> None:
         for k in ordered_keys[: len(registry) - MAX_REGISTRY_ENTRIES]:
             registry.pop(k, None)
 
-    preds = state.get("predictions_by_gid")
-    if isinstance(preds, dict) and len(preds) > MAX_REGISTRY_ENTRIES:
-        keep_gids = set((state.get("prematch_registry") or {}).keys()) | set(state.get("posted_ids") or [])
-        for k in [gid for gid in preds.keys() if gid not in keep_gids][: len(preds) - MAX_REGISTRY_ENTRIES]:
-            preds.pop(k, None)
-
 
 def register_and_lock_bets(raw_list: list, headers: dict, state: dict) -> dict[str, dict]:
     registry: dict[str, dict] = dict(state.get("prematch_registry") or {})
@@ -706,15 +699,15 @@ def evaluate_bet(bet: dict, s1: int, s2: int, ps5_s1: int | None = None, ps5_s2:
         return extended if bool(meta.get("yes", True)) else (not extended)
 
     if kind == "series5":
-        if ps5_s1 is None or ps5_s2 is None:
-            return None
+        a1 = ps5_s1 if ps5_s1 is not None else s1
+        a2 = ps5_s2 if ps5_s2 is not None else s2
         outcome = meta.get("outcome")
         if outcome == "1":
-            return ps5_s1 > ps5_s2
+            return a1 > a2
         if outcome == "2":
-            return ps5_s2 > ps5_s1
+            return a2 > a1
         if outcome == "X":
-            return ps5_s1 == ps5_s2
+            return a1 == a2
 
     return None
 
@@ -828,42 +821,268 @@ def merge_best_score(prev_s1, prev_s2, new_s1, new_s2) -> tuple[int | None, int 
     return prev_s1, prev_s2
 
 
-def format_match_message(rec: dict) -> str | None:
-    if rec.get("s1") is None or rec.get("s2") is None:
-        return None
+def _fmt_streak(val: int) -> str:
+    if val > 0:
+        return f"+{val}"
+    return str(val)
 
-    code_tag = rec.get("code_tag") or f"#{rec.get('id')}"
-    time_tag = rec.get("time_tag") or datetime.now().strftime("#t_%H_%M")
-    opp1 = rec.get("opp1") or "Team1"
-    opp2 = rec.get("opp2") or "Team2"
+
+def _step_streak(cur: int, won: bool) -> int:
+    if won:
+        return (cur + 1) if cur > 0 else 1
+    return (cur - 1) if cur < 0 else -1
+
+
+def _ensure_stats(state: dict) -> dict:
+    st = state.get("stats")
+    if not isinstance(st, dict):
+        st = {}
+    if not isinstance(st.get("teams"), dict):
+        st["teams"] = {}
+    if not isinstance(st.get("markets"), dict):
+        st["markets"] = {}
+    if not isinstance(st.get("streaks"), dict):
+        st["streaks"] = {}
+    if not isinstance(st.get("totals_history"), list):
+        st["totals_history"] = []
+    if not isinstance(st.get("h2h"), dict):
+        st["h2h"] = {}
+    state["stats"] = st
+    return st
+
+
+def _ensure_team_row(teams_map: dict, team: str) -> dict:
+    row = teams_map.get(team)
+    if not isinstance(row, dict):
+        row = {
+            "played": 0,
+            "wins": 0,
+            "losses": 0,
+            "draws": 0,
+            "streak": 0,
+            "last_match": "-",
+        }
+        teams_map[team] = row
+    return row
+
+
+def _ensure_market_row(markets_map: dict, key: str, label: str) -> dict:
+    row = markets_map.get(key)
+    if not isinstance(row, dict):
+        row = {
+            "label": label,
+            "played": 0,
+            "wins": 0,
+            "losses": 0,
+            "streak": 0,
+        }
+        markets_map[key] = row
+    else:
+        row["label"] = label
+    return row
+
+
+def _ensure_streak_row(streaks_map: dict, key: str, title: str) -> dict:
+    row = streaks_map.get(key)
+    if not isinstance(row, dict):
+        row = {
+            "title": title,
+            "streak": 0,
+        }
+        streaks_map[key] = row
+    else:
+        row["title"] = title
+    return row
+
+
+def _h2h_key(opp1: str, opp2: str) -> str:
+    a, b = sorted([opp1.strip(), opp2.strip()])
+    return f"{a} || {b}"
+
+
+def build_stats_report_and_update(rec: dict, state: dict) -> str:
+    st = _ensure_stats(state)
+    teams_map: dict[str, dict] = st["teams"]
+    markets_map: dict[str, dict] = st["markets"]
+    streaks_map: dict[str, dict] = st["streaks"]
+    totals_history: list[int] = list(st["totals_history"])
+    h2h_map: dict[str, dict] = st["h2h"]
+
+    code_tag = str(rec.get("code_tag") or f"#{rec.get('id')}")
+    time_tag = str(rec.get("time_tag") or datetime.now().strftime("#t_%H_%M"))
+    opp1 = str(rec.get("opp1") or "Team1").strip()
+    opp2 = str(rec.get("opp2") or "Team2").strip()
     s1 = int(rec["s1"])
     s2 = int(rec["s2"])
     ps5_s1 = _to_int_safe(rec.get("ps5_s1"))
     ps5_s2 = _to_int_safe(rec.get("ps5_s2"))
 
-    score_str = f"{s1}:{s2}"
-    status_icon = "✅" if s1 != s2 else "❌"
+    total = s1 + s2
+    diff = abs(s1 - s2)
+    is_extended = (s1 > 5) or (s2 > 5)
 
+    if s1 > s2:
+        winner = opp1
+        winner_type = "إضافي" if is_extended else "عادي"
+    elif s2 > s1:
+        winner = opp2
+        winner_type = "إضافي" if is_extended else "عادي"
+    else:
+        winner = "تعادل"
+        winner_type = "تعادل"
+
+    # 2. الفرق
+    t1_row = _ensure_team_row(teams_map, opp1)
+    t2_row = _ensure_team_row(teams_map, opp2)
+
+    t1_row["played"] = int(t1_row.get("played", 0)) + 1
+    t2_row["played"] = int(t2_row.get("played", 0)) + 1
+
+    if s1 > s2:
+        t1_row["wins"] = int(t1_row.get("wins", 0)) + 1
+        t1_row["streak"] = _step_streak(int(t1_row.get("streak", 0)), True)
+        t2_row["losses"] = int(t2_row.get("losses", 0)) + 1
+        t2_row["streak"] = _step_streak(int(t2_row.get("streak", 0)), False)
+    elif s2 > s1:
+        t2_row["wins"] = int(t2_row.get("wins", 0)) + 1
+        t2_row["streak"] = _step_streak(int(t2_row.get("streak", 0)), True)
+        t1_row["losses"] = int(t1_row.get("losses", 0)) + 1
+        t1_row["streak"] = _step_streak(int(t1_row.get("streak", 0)), False)
+    else:
+        t1_row["draws"] = int(t1_row.get("draws", 0)) + 1
+        t2_row["draws"] = int(t2_row.get("draws", 0)) + 1
+        t1_row["streak"] = 0
+        t2_row["streak"] = 0
+
+    t1_row["last_match"] = f"{opp1} {s1}-{s2} {opp2}"
+    t2_row["last_match"] = f"{opp1} {s1}-{s2} {opp2}"
+
+    # 3 & 4. الأسواق + الـ Odds
     raw_bets = rec.get("bets") if isinstance(rec.get("bets"), list) else []
-    bet_lines: list[str] = []
+    market_lines: list[str] = []
+    odds_lines: list[str] = []
 
     for b in raw_bets:
+        b_key = str(b.get("key") or _normalize_label(str(b.get("label") or "")))
+        b_label = str(b.get("label") or b_key)
+        b_odd = float(b.get("odd") or 0.0)
         won = evaluate_bet(b, s1, s2, ps5_s1=ps5_s1, ps5_s2=ps5_s2)
-        mark = "✅" if won is True else ("❌" if won is False else "▫️")
-        cur_odd = float(b["odd"])
-        open_odd = b.get("open_odd")
-        move_tag = ""
-        if isinstance(open_odd, (int, float)) and abs(cur_odd - float(open_odd)) >= 0.01:
-            move_tag = f" ({float(open_odd):.2f}->{cur_odd:.2f})"
-        bet_lines.append(f"{mark} {b['label']} {cur_odd:.2f}{move_tag}")
 
-    bets_text = "\n".join(bet_lines) if bet_lines else "لا توجد رهانات مسجلة قبل البداية"
+        if won is None:
+            match_res_txt = "ملغى/غير محدد"
+            odds_lines.append(f"- {b_label} | Odd: {b_odd:.2f} | {match_res_txt}")
+            continue
 
-    return (
-        f"🏁 {code_tag} {time_tag}\n"
-        f"{status_icon} {opp1} ({score_str}) {opp2}\n"
-        f"{bets_text}"
+        m_row = _ensure_market_row(markets_map, b_key, b_label)
+        m_row["played"] = int(m_row.get("played", 0)) + 1
+        if won:
+            m_row["wins"] = int(m_row.get("wins", 0)) + 1
+            m_row["streak"] = _step_streak(int(m_row.get("streak", 0)), True)
+            match_res_txt = "فاز"
+        else:
+            m_row["losses"] = int(m_row.get("losses", 0)) + 1
+            m_row["streak"] = _step_streak(int(m_row.get("streak", 0)), False)
+            match_res_txt = "خسر"
+
+        m_played = int(m_row["played"])
+        m_wins = int(m_row["wins"])
+        m_losses = int(m_row["losses"])
+        m_pct = (m_wins / m_played * 100.0) if m_played > 0 else 0.0
+        m_streak = _fmt_streak(int(m_row["streak"]))
+
+        market_lines.append(
+            f"- {b_label}: {match_res_txt} | لعب {m_played} | فايز {m_wins} | خاسر {m_losses} | نسبة {m_pct:.1f}% | سلسلة {m_streak}"
+        )
+        odds_lines.append(f"- {b_label} | Odd: {b_odd:.2f} | {match_res_txt}")
+
+    # 5. السلاسل (قبل المباراة و بعد المباراة)
+    streak_defs = [
+        ("total_even", "Total زوجي", (total % 2) == 0),
+        ("btts", "كلا الفريقين يسجل", (s1 >= 1 and s2 >= 1)),
+        ("diff_2plus", "فارق 2+", diff >= 2),
+        ("extended_yes", "أشواط/ركلات إضافية", is_extended),
+        ("total_6", "Total 6", total == 6),
+    ]
+    streak_lines: list[str] = []
+    for sk, stitle, s_won in streak_defs:
+        s_row = _ensure_streak_row(streaks_map, sk, stitle)
+        before_val = int(s_row.get("streak", 0))
+        after_val = _step_streak(before_val, s_won)
+        s_row["streak"] = after_val
+        streak_lines.append(
+            f"- {stitle}: قبل {_fmt_streak(before_val)} -> بعد {_fmt_streak(after_val)}"
+        )
+
+    # 6. المحرك (آخر 10 Totals، Total 6 في آخر 100، المواجهة)
+    totals_history.append(total)
+    totals_history = totals_history[-100:]
+    st["totals_history"] = totals_history
+
+    last_10_totals = totals_history[-10:]
+    total_6_in_last_100 = sum(1 for x in totals_history if x == 6)
+
+    hkey = _h2h_key(opp1, opp2)
+    hrow = h2h_map.get(hkey)
+    if not isinstance(hrow, dict):
+        hrow = {"played": 0, "t1_wins": 0, "t2_wins": 0, "draws": 0, "last_score": "-"}
+    hrow["played"] = int(hrow.get("played", 0)) + 1
+    if s1 > s2:
+        if opp1 <= opp2:
+            hrow["t1_wins"] = int(hrow.get("t1_wins", 0)) + 1
+        else:
+            hrow["t2_wins"] = int(hrow.get("t2_wins", 0)) + 1
+    elif s2 > s1:
+        if opp2 <= opp1:
+            hrow["t1_wins"] = int(hrow.get("t1_wins", 0)) + 1
+        else:
+            hrow["t2_wins"] = int(hrow.get("t2_wins", 0)) + 1
+    else:
+        hrow["draws"] = int(hrow.get("draws", 0)) + 1
+    hrow["last_score"] = f"{opp1} {s1}-{s2} {opp2}"
+    h2h_map[hkey] = hrow
+
+    teams_lines = [
+        f"- {tname}: لعب {int(tdata['played'])} | فايز {int(tdata['wins'])} | خاسر {int(tdata['losses'])} | تعادل {int(tdata['draws'])} | سلسلة {_fmt_streak(int(tdata['streak']))} | آخر مباراة: {tdata['last_match']}"
+        for tname, tdata in teams_map.items()
+    ]
+
+    h2h_text = (
+        f"{opp1} vs {opp2}: لعب {hrow['played']} | "
+        f"تعادل {hrow['draws']} | آخر نتيجة: {hrow['last_score']}"
     )
+
+    sections = [
+        "1. المباراة اللي فاتت:\n"
+        f"- رقم: {code_tag}\n"
+        f"- وقت: {time_tag}\n"
+        f"- فريق أول: {opp1}\n"
+        f"- فريق ثاني: {opp2}\n"
+        f"- نتيجة: {s1}-{s2}\n"
+        f"- Total: {total}\n"
+        f"- فرق: {diff}\n"
+        f"- فائز: {winner}\n"
+        f"- نوع الفائز: {winner_type}",
+        "2. الفرق صار فيهم كذا:\n"
+        + ("\n".join(teams_lines) if teams_lines else "- لا توجد بيانات"),
+        "3. الأسواق صار فيهم كذا:\n"
+        + ("\n".join(market_lines) if market_lines else "- لا توجد أسواق"),
+        "4. الـ Odds صار فيهم كذا:\n"
+        + ("\n".join(odds_lines) if odds_lines else "- لا توجد Odds"),
+        "5. السلاسل صار فيهم كذا:\n"
+        + "\n".join(streak_lines),
+        "6. المحرك صار فيه كذا:\n"
+        f"- آخر 10 Totals: {last_10_totals}\n"
+        f"- Total 6 في آخر 100: {total_6_in_last_100}\n"
+        f"- المواجهة: {h2h_text}",
+    ]
+    return "\n\n".join(sections)
+
+
+def format_match_message(rec: dict, state: dict | None = None) -> str | None:
+    if rec.get("s1") is None or rec.get("s2") is None:
+        return None
+    target_state = state if isinstance(state, dict) else {}
+    return build_stats_report_and_update(rec, target_state)
 
 
 def load_json(path: str, default):
@@ -983,7 +1202,7 @@ def sync_once(cookie: str, state: dict) -> None:
         last_seen[gid] = rec
 
         if rec["finished"] and gid not in posted_ids and rec.get("s1") is not None and rec.get("s2") is not None:
-            msg = format_match_message(rec)
+            msg = format_match_message(rec, state)
             if msg:
                 posted_ids.add(gid)
                 tg_send_message(msg)
@@ -1006,7 +1225,7 @@ def sync_once(cookie: str, state: dict) -> None:
             prev["finished"] = True
             _RUNTIME_STATS["closed_by_missing"] += 1
             if prev.get("s1") is not None and prev.get("s2") is not None:
-                msg = format_match_message(prev)
+                msg = format_match_message(prev, state)
                 if msg:
                     posted_ids.add(gid)
                     tg_send_message(msg)
