@@ -699,15 +699,15 @@ def evaluate_bet(bet: dict, s1: int, s2: int, ps5_s1: int | None = None, ps5_s2:
         return extended if bool(meta.get("yes", True)) else (not extended)
 
     if kind == "series5":
-        a1 = ps5_s1 if ps5_s1 is not None else s1
-        a2 = ps5_s2 if ps5_s2 is not None else s2
+        if ps5_s1 is None or ps5_s2 is None:
+            return None
         outcome = meta.get("outcome")
         if outcome == "1":
-            return a1 > a2
+            return ps5_s1 > ps5_s2
         if outcome == "2":
-            return a2 > a1
+            return ps5_s2 > ps5_s1
         if outcome == "X":
-            return a1 == a2
+            return ps5_s1 == ps5_s2
 
     return None
 
@@ -822,9 +822,7 @@ def merge_best_score(prev_s1, prev_s2, new_s1, new_s2) -> tuple[int | None, int 
 
 
 def _fmt_streak(val: int) -> str:
-    if val > 0:
-        return f"+{val}"
-    return str(val)
+    return f"+{val}" if val > 0 else str(val)
 
 
 def _step_streak(cur: int, won: bool) -> int:
@@ -900,6 +898,54 @@ def _h2h_key(opp1: str, opp2: str) -> str:
     return f"{a} || {b}"
 
 
+def _classify_market_group(bet: dict) -> str:
+    meta = bet.get("meta") if isinstance(bet.get("meta"), dict) else {}
+    kind = meta.get("kind")
+    if kind == "1x2":
+        return "1X2"
+    if kind in ("total", "even_odd"):
+        return "Total"
+    if kind == "btts_min":
+        return "Both"
+    if kind == "extra_penalties":
+        return "Extra"
+    if kind == "handicap":
+        return "Handicap"
+    if kind == "exact_score":
+        return "Correct"
+    if kind == "win_to_nil":
+        return "Win To Nil"
+    return "Other"
+
+
+def _unevaluable_type_name(bet: dict) -> str:
+    meta = bet.get("meta") if isinstance(bet.get("meta"), dict) else {}
+    kind = meta.get("kind")
+    if kind == "series5":
+        return "After 5 Penalties"
+    if kind == "first_unconverted":
+        return "First Unconverted Penalty"
+    if kind == "penalty_shot":
+        return "To Score Its Penalty"
+    if kind == "unconverted_total":
+        return "Total Unconverted Penalties"
+    if kind == "total":
+        return "Total (Push)"
+    return str(bet.get("label") or kind or "Unevaluable")
+
+
+def _format_market_stat_line(m_row: dict, match_res_txt: str) -> str:
+    m_played = int(m_row["played"])
+    m_wins = int(m_row["wins"])
+    m_losses = int(m_row["losses"])
+    m_pct = (m_wins / m_played * 100.0) if m_played > 0 else 0.0
+    m_streak = _fmt_streak(int(m_row["streak"]))
+    return (
+        f"  • {m_row['label']}: {match_res_txt} | لعب {m_played} | "
+        f"فايز {m_wins} | خاسر {m_losses} | نسبة {m_pct:.1f}% | سلسلة {m_streak}"
+    )
+
+
 def build_stats_report_and_update(rec: dict, state: dict) -> str:
     st = _ensure_stats(state)
     teams_map: dict[str, dict] = st["teams"]
@@ -957,20 +1003,42 @@ def build_stats_report_and_update(rec: dict, state: dict) -> str:
     t1_row["last_match"] = f"{opp1} {s1}-{s2} {opp2}"
     t2_row["last_match"] = f"{opp1} {s1}-{s2} {opp2}"
 
-    # 3 & 4. الأسواق + الـ Odds
+    # 3 & 4. تجميع الأسواق حسب النوع + استبعاد غير القابل للتقييم + الـ Odds المهمة
     raw_bets = rec.get("bets") if isinstance(rec.get("bets"), list) else []
-    market_lines: list[str] = []
-    odds_lines: list[str] = []
+
+    grouped_entries: dict[str, list[dict]] = {
+        "1X2": [],
+        "Total": [],
+        "Both": [],
+        "Extra": [],
+        "Handicap": [],
+        "Correct": [],
+        "Win To Nil": [],
+    }
+    unevaluable_types: list[str] = []
+    seen_uneval_types: set[str] = set()
+    unevaluable_count = 0
+
+    imp_1x2: list[str] = []
+    imp_correct_win: list[str] = []
+    imp_total_ou: list[str] = []
+    imp_extra: list[str] = []
+    imp_both: list[str] = []
 
     for b in raw_bets:
         b_key = str(b.get("key") or _normalize_label(str(b.get("label") or "")))
         b_label = str(b.get("label") or b_key)
         b_odd = float(b.get("odd") or 0.0)
+        meta = b.get("meta") if isinstance(b.get("meta"), dict) else {}
+        kind = meta.get("kind")
         won = evaluate_bet(b, s1, s2, ps5_s1=ps5_s1, ps5_s2=ps5_s2)
 
         if won is None:
-            match_res_txt = "ملغى/غير محدد"
-            odds_lines.append(f"- {b_label} | Odd: {b_odd:.2f} | {match_res_txt}")
+            unevaluable_count += 1
+            utype = _unevaluable_type_name(b)
+            if utype not in seen_uneval_types:
+                seen_uneval_types.add(utype)
+                unevaluable_types.append(utype)
             continue
 
         m_row = _ensure_market_row(markets_map, b_key, b_label)
@@ -984,16 +1052,63 @@ def build_stats_report_and_update(rec: dict, state: dict) -> str:
             m_row["streak"] = _step_streak(int(m_row.get("streak", 0)), False)
             match_res_txt = "خسر"
 
-        m_played = int(m_row["played"])
-        m_wins = int(m_row["wins"])
-        m_losses = int(m_row["losses"])
-        m_pct = (m_wins / m_played * 100.0) if m_played > 0 else 0.0
-        m_streak = _fmt_streak(int(m_row["streak"]))
+        grp = _classify_market_group(b)
+        entry = {
+            "label": b_label,
+            "odd": b_odd,
+            "won": bool(won),
+            "res_txt": match_res_txt,
+            "m_row": m_row,
+        }
+        if grp in grouped_entries:
+            grouped_entries[grp].append(entry)
 
-        market_lines.append(
-            f"- {b_label}: {match_res_txt} | لعب {m_played} | فايز {m_wins} | خاسر {m_losses} | نسبة {m_pct:.1f}% | سلسلة {m_streak}"
+        # جمع الـ Odds المهمة فقط
+        if kind == "1x2":
+            imp_1x2.append(f"{b_label} ({b_odd:.2f}) — {match_res_txt}")
+        elif kind == "exact_score" and won:
+            imp_correct_win.append(f"{b_label} ({b_odd:.2f}) — {match_res_txt}")
+        elif kind == "total" and meta.get("scope") == "total":
+            imp_total_ou.append(f"{b_label} ({b_odd:.2f}) — {match_res_txt}")
+        elif kind == "extra_penalties":
+            imp_extra.append(f"{b_label} ({b_odd:.2f}) — {match_res_txt}")
+        elif kind == "btts_min":
+            imp_both.append(f"{b_label} ({b_odd:.2f}) — {match_res_txt}")
+
+    # بناء نص قسم 3: الأسواق مجموعة
+    market_sections_lines: list[str] = []
+    for grp_name in ("1X2", "Total", "Both", "Extra", "Handicap", "Correct", "Win To Nil"):
+        items = grouped_entries.get(grp_name) or []
+        market_sections_lines.append(f"- {grp_name}:")
+        if not items:
+            market_sections_lines.append("  • لا يوجد")
+            continue
+
+        if grp_name == "Correct":
+            won_correct = [it for it in items if it["won"]]
+            lost_correct_count = sum(1 for it in items if not it["won"])
+            for wc in won_correct:
+                market_sections_lines.append(_format_market_stat_line(wc["m_row"], wc["res_txt"]))
+            if lost_correct_count > 0:
+                market_sections_lines.append(f"  • باقي Correct Scores: عدد {lost_correct_count} كلهم خسر")
+        else:
+            for it in items:
+                market_sections_lines.append(_format_market_stat_line(it["m_row"], it["res_txt"]))
+
+    if unevaluable_count > 0:
+        types_str = "، ".join(unevaluable_types) if unevaluable_types else "-"
+        market_sections_lines.append(
+            f"- غير قابل للتقييم من النتيجة النهائية: عدد {unevaluable_count} ({types_str}) — غير محسوبة في لعب/فايز/خاسر"
         )
-        odds_lines.append(f"- {b_label} | Odd: {b_odd:.2f} | {match_res_txt}")
+
+    # بناء نص قسم 4: الـ Odds المهمة
+    odds_lines = [
+        "- 1X2: " + (" | ".join(imp_1x2) if imp_1x2 else "لا يوجد"),
+        "- Correct الفايز: " + (" | ".join(imp_correct_win) if imp_correct_win else "لا يوجد"),
+        "- Total Over/Under: " + (" | ".join(imp_total_ou) if imp_total_ou else "لا يوجد"),
+        "- Extra: " + (" | ".join(imp_extra) if imp_extra else "لا يوجد"),
+        "- Both: " + (" | ".join(imp_both) if imp_both else "لا يوجد"),
+    ]
 
     # 5. السلاسل (قبل المباراة و بعد المباراة)
     streak_defs = [
@@ -1052,7 +1167,7 @@ def build_stats_report_and_update(rec: dict, state: dict) -> str:
     )
 
     sections = [
-        "1. المباراة اللي فاتت:\n"
+        "1. المباراة:\n"
         f"- رقم: {code_tag}\n"
         f"- وقت: {time_tag}\n"
         f"- فريق أول: {opp1}\n"
@@ -1062,15 +1177,11 @@ def build_stats_report_and_update(rec: dict, state: dict) -> str:
         f"- فرق: {diff}\n"
         f"- فائز: {winner}\n"
         f"- نوع الفائز: {winner_type}",
-        "2. الفرق صار فيهم كذا:\n"
-        + ("\n".join(teams_lines) if teams_lines else "- لا توجد بيانات"),
-        "3. الأسواق صار فيهم كذا:\n"
-        + ("\n".join(market_lines) if market_lines else "- لا توجد أسواق"),
-        "4. الـ Odds صار فيهم كذا:\n"
-        + ("\n".join(odds_lines) if odds_lines else "- لا توجد Odds"),
-        "5. السلاسل صار فيهم كذا:\n"
-        + "\n".join(streak_lines),
-        "6. المحرك صار فيه كذا:\n"
+        "2. الفرق:\n" + ("\n".join(teams_lines) if teams_lines else "- لا توجد بيانات"),
+        "3. الأسواق مجموعة:\n" + "\n".join(market_sections_lines),
+        "4. الـ Odds المهمة:\n" + "\n".join(odds_lines),
+        "5. السلاسل:\n" + "\n".join(streak_lines),
+        "6. المحرك:\n"
         f"- آخر 10 Totals: {last_10_totals}\n"
         f"- Total 6 في آخر 100: {total_6_in_last_100}\n"
         f"- المواجهة: {h2h_text}",
