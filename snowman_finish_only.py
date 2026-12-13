@@ -484,6 +484,7 @@ def extract_bets_from_game(g: dict, ev_json: dict | None = None) -> list[dict]:
 
 
 def register_and_lock_bets(raw_list: list, headers: dict, state: dict) -> dict[str, dict]:
+    """يلتقط الرهانات حصراً أثناء مرحلة PreMatch ويجمّدها بمجرد البدء أو الانتهاء."""
     registry: dict[str, dict] = dict(state.get("prematch_registry") or {})
 
     for g in raw_list:
@@ -503,15 +504,19 @@ def register_and_lock_bets(raw_list: list, headers: dict, state: dict) -> dict[s
 
         bets = existing.get("bets") or []
         ev_json = None
-        if pre_feed or not bets:
+
+        if pre_feed:
             ev_json = fetch_game_events(ev_id, headers, referer=ref)
-            if not (isinstance(ev_json, dict) and ev_json.get("isFinished") is True):
+            is_fin = isinstance(ev_json, dict) and ev_json.get("isFinished") is True
+            pre_ev = is_prematch_events(ev_json)
+            if not is_fin and pre_ev:
                 fresh = extract_bets_from_game(g, ev_json=ev_json)
                 if fresh:
                     bets = fresh
+            pre_now = pre_ev and (not is_fin)
             time.sleep(0.1)
-
-        pre_now = pre_feed or is_prematch_events(ev_json)
+        else:
+            pre_now = False
 
         registry[gid] = {
             "game_id": gid,
