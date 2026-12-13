@@ -157,7 +157,7 @@ def http_post_json(url: str, payload: dict) -> dict | None:
 def tg_send_message(text: str) -> None:
     if not TG_BOT_TOKEN or not CHANNEL_ID:
         return
-    http_post_json(
+    res = http_post_json(
         f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
         {
             "chat_id": str(CHANNEL_ID),
@@ -165,6 +165,10 @@ def tg_send_message(text: str) -> None:
             "disable_web_page_preview": True,
         },
     )
+    if res and res.get("ok"):
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Sent to Telegram")
+    else:
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Telegram send failed: {res}")
 
 
 def _to_int_safe(val) -> int | None:
@@ -375,4 +379,492 @@ def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, d
             line_num = float(p_val)
             is_over = t_code == 4118
             return f"Total Unconverted Penalties {'Over' if is_over else 'Under'} {line_num:g}", {
-                "
+                "kind": "unconverted_total",
+                "over": is_over,
+                "line": line_num,
+            }
+        except (ValueError, TypeError):
+            pass
+
+    if g_code == 11146 and t_code in (15627, 15628):
+        team_name = opp1 if t_code == 15627 else opp2
+        return f"First Unconverted Penalty - {team_name}", {
+            "kind": "first_unconverted",
+            "side": 1 if t_code == 15627 else 2,
+        }
+
+    if g_code == 776 and t_code in (1422, 1423, 1424, 1425) and p_val is not None:
+        shot_num = str(p_val).strip()
+        if t_code in (1422, 1423):
+            is_yes = t_code == 1422
+            return f"{opp1} To Score Its {shot_num} Penalty - {'Yes' if is_yes else 'No'}", {
+                "kind": "penalty_shot",
+                "side": 1,
+                "shot": shot_num,
+                "yes": is_yes,
+            }
+        is_yes = t_code == 1424
+        return f"{opp2} To Score Its {shot_num} Penalty - {'Yes' if is_yes else 'No'}", {
+            "kind": "penalty_shot",
+            "side": 2,
+            "shot": shot_num,
+            "yes": is_yes,
+        }
+
+    p_part = f" ({p_val})" if p_val not in (None, "") else ""
+    return f"Option T={t_code} G={g_code}{p_part}", {
+        "kind": "dynamic",
+        "T": t_code,
+        "G": g_code,
+        "P": p_val,
+    }
+
+
+def collect_raw_market_items(g: dict, ev_json: dict | None = None) -> list[dict]:
+    items: list[dict] = []
+
+    if isinstance(g.get("E"), list):
+        for it in g["E"]:
+            if isinstance(it, dict):
+                items.append(normalize_market_item(it))
+
+    if isinstance(g.get("AE"), list):
+        for grp in g["AE"]:
+            if isinstance(grp, dict) and isinstance(grp.get("ME"), list):
+                for it in grp["ME"]:
+                    if isinstance(it, dict):
+                        items.append(normalize_market_item(it, group_id=grp.get("G")))
+
+    if isinstance(ev_json, dict) and isinstance(ev_json.get("eventGroups"), list):
+        for grp in ev_json["eventGroups"]:
+            if not isinstance(grp, dict):
+                continue
+            gid = grp.get("groupId")
+            ev_lists = grp.get("events")
+            if isinstance(ev_lists, list):
+                for sub_list in ev_lists:
+                    if isinstance(sub_list, list):
+                        for it in sub_list:
+                            if isinstance(it, dict):
+                                items.append(normalize_market_item(it, group_id=gid))
+
+    return items
+
+
+def extract_bets_from_game(g: dict, ev_json: dict | None = None) -> list[dict]:
+    opp1 = str(g.get("O1E") or g.get("O1") or "Team1").strip()
+    opp2 = str(g.get("O2E") or g.get("O2") or "Team2").strip()
+    raw_items = collect_raw_market_items(g, ev_json=ev_json)
+
+    bets: list[dict] = []
+    seen_keys: set[str] = set()
+    seen_labels: set[str] = set()
+
+    for it in raw_items:
+        if it.get("blocked"):
+            continue
+        coef = it.get("C")
+        if not isinstance(coef, (int, float)) or float(coef) <= 1.0:
+            continue
+
+        t_code = it.get("T")
+        g_code = it.get("G")
+        p_val = it.get("P")
+        exact = parse_exact_score_from_item(it)
+        p_tag = f"{exact[0]}-{exact[1]}" if exact else str(p_val)
+        uniq = f"{t_code}|{g_code}|{p_tag}"
+        if uniq in seen_keys:
+            continue
+        seen_keys.add(uniq)
+
+        label, meta = build_dynamic_market_label(it, opp1, opp2)
+        if label in seen_labels:
+            continue
+        seen_labels.add(label)
+
+        bets.append({
+            "key": uniq,
+            "label": label,
+            "meta": meta,
+            "odd": round(float(coef), 2),
+        })
+
+    return bets
+
+
+def register_and_lock_bets(raw_list: list, headers: dict, state: dict) -> dict[str, dict]:
+    registry: dict[str, dict] = dict(state.get("prematch_registry") or {})
+
+    for g in raw_list:
+        if not isinstance(g, dict) or g.get("I") is None:
+            continue
+        gid = str(g["I"])
+        existing = registry.get(gid) if isinstance(registry.get(gid), dict) else {}
+
+        if existing.get("locked"):
+            continue
+
+        opp1 = str(g.get("O1E") or g.get("O1") or "Team1").strip()
+        opp2 = str(g.get("O2E") or g.get("O2") or "Team2").strip()
+        ev_id = get_events_game_id(g)
+        ref = build_game_referer(g, ev_id)
+        pre_feed = is_prematch_feed(g)
+
+        bets = existing.get("bets") or []
+        ev_json = None
+
+        if pre_feed:
+            ev_json = fetch_game_events(ev_id, headers, referer=ref)
+            is_fin = isinstance(ev_json, dict) and ev_json.get("isFinished") is True
+            pre_ev = is_prematch_events(ev_json)
+            if not is_fin and pre_ev:
+                fresh = extract_bets_from_game(g, ev_json=ev_json)
+                if fresh:
+                    bets = fresh
+            pre_now = pre_ev and (not is_fin)
+            time.sleep(0.1)
+        else:
+            pre_now = False
+
+        registry[gid] = {
+            "game_id": gid,
+            "ev_id": ev_id,
+            "referer": ref,
+            "code_tag": extract_match_code_tag(g),
+            "time_tag": extract_time_tag(g),
+            "opp1": opp1,
+            "opp2": opp2,
+            "bets": bets,
+            "captured_at": existing.get("captured_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "locked": not pre_now,
+        }
+
+    state["prematch_registry"] = registry
+    return registry
+
+
+def evaluate_bet(bet: dict, s1: int, s2: int) -> bool | None:
+    meta = bet.get("meta") if isinstance(bet.get("meta"), dict) else {}
+    kind = meta.get("kind")
+    total_goals = s1 + s2
+
+    if kind == "exact_score":
+        return (s1 == int(meta.get("s1", -1))) and (s2 == int(meta.get("s2", -1)))
+
+    if kind == "1x2":
+        side = meta.get("side")
+        if side == 1:
+            return s1 > s2
+        if side == 2:
+            return s2 > s1
+        if side == 0:
+            return s1 == s2
+
+    if kind == "handicap":
+        side = meta.get("side")
+        line = float(meta.get("line", 0.0))
+        if side == 1:
+            return (s1 + line) > s2
+        if side == 2:
+            return (s2 + line) > s1
+
+    if kind == "total":
+        scope = meta.get("scope", "total")
+        line = float(meta.get("line", 0.0))
+        is_over = bool(meta.get("over", True))
+        val = s1 if scope == "t1" else (s2 if scope == "t2" else total_goals)
+        if val == line:
+            return None
+        return (val > line) if is_over else (val < line)
+
+    if kind == "btts_min":
+        min_g = int(meta.get("min_goals", 1))
+        both_reached = (s1 >= min_g) and (s2 >= min_g)
+        return both_reached if bool(meta.get("yes", True)) else (not both_reached)
+
+    if kind == "even_odd":
+        is_even = (total_goals % 2) == 0
+        return is_even if bool(meta.get("even", True)) else (not is_even)
+
+    if kind == "win_to_nil":
+        side = meta.get("side")
+        yes = bool(meta.get("yes", True))
+        won = ((s1 > s2) and (s2 == 0)) if side == 1 else ((s2 > s1) and (s1 == 0))
+        return won if yes else (not won)
+
+    if kind == "extra_penalties":
+        extended = (s1 > 5) or (s2 > 5)
+        return extended if bool(meta.get("yes", True)) else (not extended)
+
+    if kind == "series5":
+        outcome = meta.get("outcome")
+        if outcome == "1":
+            return s1 > s2
+        if outcome == "2":
+            return s2 > s1
+        if outcome == "X":
+            return s1 == s2
+
+    return None
+
+
+def parse_match_score_and_status(g: dict) -> tuple[int | None, int | None, bool]:
+    sc = g.get("SC") if isinstance(g.get("SC"), dict) else {}
+    fs = sc.get("FS") if isinstance(sc.get("FS"), dict) else {}
+
+    s1 = _to_int_safe(fs.get("S1"))
+    s2 = _to_int_safe(fs.get("S2"))
+
+    if s1 is None or s2 is None:
+        s1 = _to_int_safe(sc.get("S1"))
+        s2 = _to_int_safe(sc.get("S2"))
+
+    ps = sc.get("PS")
+    if (s1 is None or s2 is None) and isinstance(ps, list) and ps:
+        last_p = ps[-1]
+        if isinstance(last_p, dict):
+            s1 = _to_int_safe(last_p.get("S1"))
+            s2 = _to_int_safe(last_p.get("S2"))
+        elif isinstance(last_p, str):
+            m = re.match(r"^\s*(\d+)\s*[-:]\s*(\d+)\s*$", last_p)
+            if m:
+                s1, s2 = int(m.group(1)), int(m.group(2))
+
+    cps = str(sc.get("CPS") or "").lower()
+    sls = str(sc.get("SLS") or "").lower()
+    is_finished = any(
+        k in f"{cps} {sls}"
+        for k in ("final", "finish", "end", "انته", "نهاية", "завершен")
+    )
+    return s1, s2, is_finished
+
+
+def extract_from_game_events(ev_json: dict) -> tuple[int | None, int | None, bool, bool]:
+    if not isinstance(ev_json, dict):
+        return None, None, False, False
+
+    non_started = is_prematch_events(ev_json)
+    sc = ev_json.get("scores") if isinstance(ev_json.get("scores"), dict) else {}
+
+    s1 = _to_int_safe(sc.get("scoreOpp1"))
+    s2 = _to_int_safe(sc.get("scoreOpp2"))
+
+    detail = sc.get("fullScoreDetail") if isinstance(sc.get("fullScoreDetail"), dict) else {}
+    if s1 is None:
+        s1 = _to_int_safe(detail.get("scoreOpp1"))
+    if s2 is None:
+        s2 = _to_int_safe(detail.get("scoreOpp2"))
+
+    for key in ("fullScore", "score", "currentScore"):
+        txt = str(sc.get(key) or "").strip()
+        m = re.match(r"^(\d+)\s*[-:]\s*(\d+)$", txt)
+        if m:
+            s1, s2 = int(m.group(1)), int(m.group(2))
+            break
+
+    info_txt = str(sc.get("info") or "").lower()
+    period_name = str(sc.get("currentPeriodName") or "").lower()
+    game_status = _to_int_safe(sc.get("gameStatus"))
+
+    is_finished = (not non_started) and (
+        ev_json.get("isFinished") is True
+        or bool(sc.get("isFinished"))
+        or game_status == 1
+        or any(
+            k in f"{info_txt} {period_name}"
+            for k in ("game finished", "full time", "full-time", "final", "finished", "ended", "انته", "نهاية")
+        )
+    )
+    return s1, s2, is_finished, non_started
+
+
+def extract_match_code_tag(g: dict) -> str:
+    num_val = g.get("N")
+    if num_val is not None and str(num_val).strip():
+        s = re.sub(r"[^\w#]+", "", str(num_val).strip())
+        return s if s.startswith("#") else f"#N{s}"
+    return f"#{g.get('I')}"
+
+
+def extract_time_tag(g: dict) -> str:
+    for field in ("S", "U"):
+        ts_val = g.get(field)
+        if isinstance(ts_val, (int, float)) and ts_val > 0:
+            return datetime.fromtimestamp(int(ts_val)).strftime("#t_%H_%M")
+    return datetime.now().strftime("#t_%H_%M")
+
+
+def merge_best_score(prev_s1, prev_s2, new_s1, new_s2) -> tuple[int | None, int | None]:
+    if new_s1 is not None and new_s2 is not None:
+        if prev_s1 is None or prev_s2 is None:
+            return int(new_s1), int(new_s2)
+        if int(new_s1) > 0 or int(new_s2) > 0:
+            return int(new_s1), int(new_s2)
+        if int(prev_s1) > 0 or int(prev_s2) > 0:
+            return int(prev_s1), int(prev_s2)
+        return 0, 0
+    return prev_s1, prev_s2
+
+
+def format_match_message(rec: dict) -> str | None:
+    if rec.get("s1") is None or rec.get("s2") is None:
+        return None
+
+    code_tag = rec.get("code_tag") or f"#{rec.get('id')}"
+    time_tag = rec.get("time_tag") or datetime.now().strftime("#t_%H_%M")
+    opp1 = rec.get("opp1") or "Team1"
+    opp2 = rec.get("opp2") or "Team2"
+    s1 = int(rec["s1"])
+    s2 = int(rec["s2"])
+
+    score_str = f"{s1}:{s2}"
+    status_icon = "✅" if s1 != s2 else "❌"
+
+    raw_bets = rec.get("bets") if isinstance(rec.get("bets"), list) else []
+    bet_lines: list[str] = []
+
+    for b in raw_bets:
+        won = evaluate_bet(b, s1, s2)
+        mark = "✅" if won is True else ("❌" if won is False else "▫️")
+        bet_lines.append(f"{mark} {b['label']} {float(b['odd']):.2f}")
+
+    bets_text = "\n".join(bet_lines) if bet_lines else "لا توجد رهانات مسجلة قبل البداية"
+
+    return (
+        f"🏁 {code_tag} {time_tag}\n"
+        f"{status_icon} {opp1} ({score_str}) {opp2}\n"
+        f"{bets_text}"
+    )
+
+
+def load_json(path: str, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path: str, data) -> None:
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def sync_once(cookie: str, state: dict) -> None:
+    headers = dict(DEFAULT_HEADERS)
+    if cookie:
+        headers["Cookie"] = cookie
+
+    data = http_get_json(f"{BASE_URL}{FEED_PATH}", headers=headers)
+    if not data:
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Feed empty or blocked")
+        return
+
+    raw_list = data.get("Value") if isinstance(data.get("Value"), list) else []
+    registry = register_and_lock_bets(raw_list, headers, state)
+
+    posted_ids = set(state.get("posted_ids") or [])
+    last_seen = dict(state.get("last_seen") or {})
+    missing = dict(state.get("missing") or {})
+
+    active_ids: set[str] = set()
+    for g in raw_list:
+        if not isinstance(g, dict) or g.get("I") is None:
+            continue
+        gid = str(g["I"])
+        active_ids.add(gid)
+        missing[gid] = 0
+
+        opp1 = str(g.get("O1E") or g.get("O1") or "Team1").strip()
+        opp2 = str(g.get("O2E") or g.get("O2") or "Team2").strip()
+        s1, s2, finished = parse_match_score_and_status(g)
+
+        reg_info = registry.get(gid) or {}
+        ev_id = str(reg_info.get("ev_id") or get_events_game_id(g))
+        ref = reg_info.get("referer") or build_game_referer(g, ev_id)
+
+        ev_json = fetch_game_events(ev_id, headers, referer=ref)
+        ev_s1, ev_s2, ev_finished, non_started = extract_from_game_events(ev_json or {})
+
+        if non_started:
+            continue
+
+        cand_s1, cand_s2 = merge_best_score(s1, s2, ev_s1, ev_s2)
+        if ev_finished:
+            finished = True
+
+        prev = last_seen.get(gid, {})
+        cur_s1, cur_s2 = merge_best_score(prev.get("s1"), prev.get("s2"), cand_s1, cand_s2)
+
+        rec = {
+            "id": gid,
+            "ev_id": ev_id,
+            "referer": ref,
+            "code_tag": reg_info.get("code_tag") or prev.get("code_tag") or extract_match_code_tag(g),
+            "time_tag": reg_info.get("time_tag") or prev.get("time_tag") or extract_time_tag(g),
+            "opp1": reg_info.get("opp1") or opp1,
+            "opp2": reg_info.get("opp2") or opp2,
+            "s1": cur_s1,
+            "s2": cur_s2,
+            "bets": reg_info.get("bets") or prev.get("bets") or [],
+            "finished": finished or bool(prev.get("finished")),
+        }
+        last_seen[gid] = rec
+
+        if rec["finished"] and gid not in posted_ids and rec.get("s1") is not None and rec.get("s2") is not None:
+            msg = format_match_message(rec)
+            if msg:
+                posted_ids.add(gid)
+                tg_send_message(msg)
+        time.sleep(0.15)
+
+    for gid, prev in list(last_seen.items()):
+        if gid in active_ids or gid in posted_ids:
+            continue
+        missing[gid] = int(missing.get(gid) or 0) + 1
+        if missing[gid] >= MISSING_CYCLES_TO_FINISH:
+            for candidate_id in dict.fromkeys([str(prev.get("ev_id") or gid), gid]):
+                ev_json = fetch_game_events(candidate_id, headers, referer=prev.get("referer"))
+                ev_s1, ev_s2, _, ev_non_started = extract_from_game_events(ev_json or {})
+                if not ev_non_started:
+                    m_s1, m_s2 = merge_best_score(prev.get("s1"), prev.get("s2"), ev_s1, ev_s2)
+                    if m_s1 is not None and m_s2 is not None:
+                        prev["s1"], prev["s2"] = m_s1, m_s2
+
+            prev["finished"] = True
+            if prev.get("s1") is not None and prev.get("s2") is not None:
+                msg = format_match_message(prev)
+                if msg:
+                    posted_ids.add(gid)
+                    tg_send_message(msg)
+            last_seen.pop(gid, None)
+
+    state["posted_ids"] = list(posted_ids)[-500:]
+    state["last_seen"] = {k: v for k, v in last_seen.items() if k not in posted_ids}
+    state["missing"] = {k: v for k, v in missing.items() if k not in posted_ids}
+    save_json(STATE_FILE, state)
+
+    print(
+        f"[{datetime.now().strftime('%H:%M:%S')}] Feed: {len(raw_list)} | "
+        f"Tracked: {len(registry)} | Live: {len(active_ids)} | Posted: {len(posted_ids)}"
+    )
+
+
+def main() -> None:
+    cookie = load_cookie()
+    state = load_json(STATE_FILE, {})
+    while True:
+        try:
+            sync_once(cookie, state)
+        except Exception as exc:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Error: {exc}")
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
