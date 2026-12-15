@@ -2,7 +2,7 @@ import json
 import os
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
@@ -45,7 +45,7 @@ DEFAULT_CHAT_ID = os.environ.get(
     "-1005841616300",
 ).strip()
 
-STATE_FILE = "islamov2_legend_state.json"
+STATE_FILE = "islamov2_silent_acca_state.json"
 COOKIE_FILE = "coinplay_cookie.txt"
 POLL_INTERVAL_SECONDS = 5
 TG_MAX_MESSAGE_LEN = 4096
@@ -60,14 +60,14 @@ PENALTY_KEYWORDS = (
     "ترجيح",
 )
 
-BTN_SCAN = "🔍 فحص الآن"
-BTN_ACCA = "🧩 بناء تراكمي"
+BTN_BUILD_ACCA = "🧩 بناء تراكمي الآن"
+BTN_MONITOR = "👁️ مراقبة التراكميات"
 BTN_STATS = "📊 الرصيد والإحصائيات"
 BTN_SETTINGS = "⚙️ الإعدادات"
 
 MAIN_KEYBOARD = {
     "keyboard": [
-        [{"text": BTN_SCAN}, {"text": BTN_ACCA}],
+        [{"text": BTN_BUILD_ACCA}, {"text": BTN_MONITOR}],
         [{"text": BTN_STATS}, {"text": BTN_SETTINGS}],
     ],
     "resize_keyboard": True,
@@ -524,21 +524,21 @@ def analyze_match(
         e.max_lose = bucket_max_lose(e.odd)
         if e.odd >= 1.60 and e.ev > 0.0 and e.linked_count >= 5 and (e.overround <= 1.22 or e.ev >= 0.20):
             e.score = e.ev * (1.0 / e.max_lose)
-            e.reason = (
-                f"روابط: {e.linked_count} | P_True={e.p_true:.1%} | "
-                f"BE={e.break_even:.2f} | Overround={(e.overround-1)*100:.1f}%"
-            )
+            e.reason = f"EV={e.ev*100:+.1f}% | P_True={e.p_true:.1%}"
             eligible.append(e)
 
     if not can_trade:
         return None, f"متوقف: {br_note}"
     if not eligible:
-        return None, "لا يوجد خيار مؤهل حالياً"
+        return None, "لا يوجد خيار مؤهل"
     eligible.sort(key=lambda x: x.score, reverse=True)
     return eligible[0], br_note
 
 
-def scan_fifa_matches(state: dict, chat_id: str | None = None, force_send: bool = False) -> int:
+def store_fifa_matches_silently(state: dict) -> int:
+    """
+    يسحب المباريات ويخزنها بصمت دون إرسال رسائل للمباريات الفردية.
+    """
     feed_url = f"{BASE_URL}{FIFA_FEED_PATH}"
     headers = dict(DEFAULT_HEADERS)
     cookie = load_cookie()
@@ -550,14 +550,14 @@ def scan_fifa_matches(state: dict, chat_id: str | None = None, force_send: bool 
 
     bankroll = BankrollState.from_dict(state.get("bankroll"))
     seen_ids: set[str] = set(state.get("seen_ids") or [])
-    recent_picks: List[dict] = list(state.get("recent_picks") or [])
-    sent = 0
+    stored_picks: List[dict] = list(state.get("stored_picks") or [])
+    added = 0
 
     for g in raw_list:
         if not is_not_started_match(g):
             continue
         gid = str(g["I"])
-        if not force_send and gid in seen_ids:
+        if gid in seen_ids:
             continue
 
         ev_id = get_events_game_id(g)
@@ -567,128 +567,170 @@ def scan_fifa_matches(state: dict, chat_id: str | None = None, force_send: bool 
         opp1 = str(g.get("O1") or g.get("O1E") or "Team 1").strip()
         opp2 = str(g.get("O2") or g.get("O2E") or "Team 2").strip()
         league = str(g.get("L") or g.get("LE") or "FIFA").strip()
-        starts_in = str((g.get("SC") or {}).get("SLS") or "قبل البدء").strip()
         mode = "fifa_3x3" if "3x3" in league.lower() else "football"
 
-        best, note = analyze_match(extract_live_markets(g, ev_json), mode=mode, bankroll=bankroll)
+        best, _ = analyze_match(extract_live_markets(g, ev_json), mode=mode, bankroll=bankroll)
         seen_ids.add(gid)
 
-        pick_id = len(recent_picks) + 1
-        pick_rec = {
-            "id": pick_id,
-            "game_id": gid,
-            "league": league,
-            "match": f"{opp1} vs {opp2}",
-            "starts_in": starts_in,
-            "market": best.name if best else "NONE",
-            "odd": round(best.odd, 2) if best else 0.0,
-            "p_true": round(best.p_true, 4) if best else 0.0,
-            "ev": round(best.ev, 4) if best else 0.0,
-            "reason": best.reason if best else note,
-            "status": "PENDING",
-        }
-        recent_picks.append(pick_rec)
-
-        inline_kb = None
         if best:
-            inline_kb = {
-                "inline_keyboard": [[
-                    {"text": "✅ فاز (WON)", "callback_data": f"settle:pick:{pick_id}:win"},
-                    {"text": "❌ خسر (LOST)", "callback_data": f"settle:pick:{pick_id}:loss"},
-                ]]
-            }
+            pick_id = len(stored_picks) + 1
+            stored_picks.append({
+                "id": pick_id,
+                "game_id": gid,
+                "league": league,
+                "match": f"{opp1} vs {opp2}",
+                "market": best.name,
+                "odd": round(best.odd, 2),
+                "ev": round(best.ev, 4),
+                "used": False,
+            })
+            added += 1
 
-        msg = (
-            f"⚡ رهان فيفا جديد #{pick_id}\n"
-            f"🏆 البطولة: {league}\n"
-            f"🆚 المباراة: {pick_rec['match']}\n"
-            f"⏱️ الحالة: {starts_in}\n"
-            f"💰 الرصيد: {bankroll.units:+.2f}u\n\n"
-            + (
-                f"🎯 السوق: {best.name}\n"
-                f"📈 Odd: {best.odd:.2f} | P_True: {best.p_true*100:.2f}% | EV: {best.ev*100:+.2f}%\n"
-                f"📌 {best.reason}"
-                if best
-                else f"ℹ️ {note}"
-            )
-        )
-        tg_send(msg, chat_id=chat_id, reply_markup=inline_kb or MAIN_KEYBOARD)
-        sent += 1
-
-    state["seen_ids"] = list(seen_ids)[-800:]
-    state["recent_picks"] = recent_picks[-150:]
-    state["bankroll"] = bankroll.to_dict()
-    return sent
+    state["seen_ids"] = list(seen_ids)[-1000:]
+    state["stored_picks"] = stored_picks[-300:]
+    return added
 
 
-def build_accumulators(state: dict, chat_id: str | None = None) -> int:
+def format_acca_message(acca: dict) -> str:
+    status_icon = {
+        "PENDING": "⏳ قيد المتابعة",
+        "WON": "✅ فاز بالكامل",
+        "LOST": "❌ خسر",
+    }.get(str(acca.get("status") or "PENDING"), "⏳ قيد المتابعة")
+
+    lines = [
+        f"🧩 تراكمي #{acca['id']} — {status_icon}",
+        f"📈 إجمالي Odd: {float(acca['total_odd']):.2f}",
+        "",
+    ]
+    for idx, leg in enumerate(acca.get("legs") or [], start=1):
+        st = leg.get("status") or "PENDING"
+        icon = "⏳" if st == "PENDING" else ("✅" if st == "WON" else "❌")
+        lines.append(f"{idx}. {icon} {leg['match']} | {leg['market']} @ {float(leg['odd']):.2f}")
+    return "\n".join(lines)
+
+
+def acca_inline_keyboard(acca: dict) -> dict:
+    acca_id = acca["id"]
+    rows = []
+    leg_btns = []
+    for idx, leg in enumerate(acca.get("legs") or [], start=1):
+        leg_btns.append({"text": f"✅ {idx}", "callback_data": f"leg:{acca_id}:{idx}:win"})
+        leg_btns.append({"text": f"❌ {idx}", "callback_data": f"leg:{acca_id}:{idx}:loss"})
+    for i in range(0, len(leg_btns), 4):
+        rows.append(leg_btns[i:i + 4])
+    rows.append([
+        {"text": "👁️ مراقبة التراكمي", "callback_data": f"mon:{acca_id}"},
+        {"text": "✅ فاز الكل", "callback_data": f"acca:{acca_id}:win"},
+        {"text": "❌ خسر الكل", "callback_data": f"acca:{acca_id}:loss"},
+    ])
+    return {"inline_keyboard": rows}
+
+
+def build_accumulators_when_ready(state: dict, chat_id: str | None = None) -> int:
     acca_size = int(state.get("acca_size") or 3)
-    picks: List[dict] = list(state.get("recent_picks") or [])
-    used_ids: set[str] = set(state.get("used_acca_pick_ids") or [])
+    stored_picks: List[dict] = list(state.get("stored_picks") or [])
     accumulators: List[dict] = list(state.get("accumulators") or [])
 
-    pool = [
-        p for p in picks
-        if str(p.get("id")) not in used_ids
-        and p.get("market") != "NONE"
-        and float(p.get("odd") or 0.0) >= 1.60
-    ]
-
+    available = [p for p in stored_picks if not p.get("used")]
     created = 0
-    while len(pool) >= acca_size:
-        batch = pool[:acca_size]
-        pool = pool[acca_size:]
+
+    while len(available) >= acca_size:
+        batch = available[:acca_size]
+        available = available[acca_size:]
         total_odd = 1.0
+        legs = []
         for item in batch:
+            item["used"] = True
             total_odd *= float(item["odd"])
-            used_ids.add(str(item["id"]))
+            legs.append({
+                "match": item["match"],
+                "market": item["market"],
+                "odd": float(item["odd"]),
+                "status": "PENDING",
+            })
 
         acca_id = len(accumulators) + 1
         acca = {
             "id": acca_id,
             "total_odd": round(total_odd, 2),
             "status": "PENDING",
-            "legs": batch,
+            "settled_bankroll": False,
+            "legs": legs,
         }
         accumulators.append(acca)
         created += 1
 
-        lines = [
-            f"🧩 قسيمة تراكمية #{acca_id} ({len(batch)} مباريات)",
-            f"📈 إجمالي Odd: {acca['total_odd']:.2f}",
-            "⏳ الحالة: PENDING",
-            "",
-        ]
-        for idx, leg in enumerate(batch, start=1):
-            lines.append(f"{idx}. {leg['match']} — {leg['market']} @ {float(leg['odd']):.2f}")
+        tg_send(
+            format_acca_message(acca),
+            chat_id=chat_id,
+            reply_markup=acca_inline_keyboard(acca),
+        )
 
-        inline_kb = {
-            "inline_keyboard": [[
-                {"text": "✅ فاز التراكمي", "callback_data": f"settle:acca:{acca_id}:win"},
-                {"text": "❌ خسر التراكمي", "callback_data": f"settle:acca:{acca_id}:loss"},
-            ]]
-        }
-        tg_send("\n".join(lines), chat_id=chat_id, reply_markup=inline_kb)
-
-    state["used_acca_pick_ids"] = list(used_ids)[-600:]
+    state["stored_picks"] = stored_picks[-300:]
     state["accumulators"] = accumulators[-150:]
     return created
+
+
+def recalculate_acca_status(acca: dict, bankroll: BankrollState) -> None:
+    legs = acca.get("legs") or []
+    statuses = [str(l.get("status") or "PENDING") for l in legs]
+
+    new_status = "PENDING"
+    if any(s == "LOST" for s in statuses):
+        new_status = "LOST"
+    elif len(statuses) > 0 and all(s == "WON" for s in statuses):
+        new_status = "WON"
+
+    prev_status = str(acca.get("status") or "PENDING")
+    acca["status"] = new_status
+
+    if not acca.get("settled_bankroll") and new_status in ("WON", "LOST"):
+        bankroll.settle(new_status == "WON")
+        acca["settled_bankroll"] = True
+    elif prev_status in ("WON", "LOST") and new_status == "PENDING":
+        # تراجع عن تسوية سابقة إذا عُدلت مباراة إلى PENDING
+        if prev_status == "WON":
+            bankroll.units -= bankroll.stake_per_match
+            bankroll.wins = max(0, bankroll.wins - 1)
+        elif prev_status == "LOST":
+            bankroll.units += bankroll.stake_per_match
+            bankroll.losses = max(0, bankroll.losses - 1)
+        acca["settled_bankroll"] = False
+
+
+def send_monitor_summary(state: dict, chat_id: str | None = None, acca_id: str | None = None) -> None:
+    accumulators: List[dict] = list(state.get("accumulators") or [])
+    if not accumulators:
+        tg_send("لا توجد تراكميات منشأة حتى الآن.", chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
+        return
+
+    if acca_id is not None:
+        target = next((a for a in accumulators if str(a.get("id")) == str(acca_id)), None)
+        if target:
+            tg_send(format_acca_message(target), chat_id=chat_id, reply_markup=acca_inline_keyboard(target))
+            return
+
+    latest_list = list(reversed(accumulators))[:5]
+    for acca in latest_list:
+        tg_send(format_acca_message(acca), chat_id=chat_id, reply_markup=acca_inline_keyboard(acca))
 
 
 def format_stats_message(state: dict) -> str:
     br = BankrollState.from_dict(state.get("bankroll"))
     can_t, note = br.can_trade()
-    acca_size = int(state.get("acca_size") or 3)
-    picks_count = len(state.get("recent_picks") or [])
-    accas_count = len(state.get("accumulators") or [])
+    stored_unused = len([p for p in (state.get("stored_picks") or []) if not p.get("used")])
+    accas = list(state.get("accumulators") or [])
+    won_c = len([a for a in accas if a.get("status") == "WON"])
+    lost_c = len([a for a in accas if a.get("status") == "LOST"])
+    pend_c = len([a for a in accas if (a.get("status") or "PENDING") == "PENDING"])
+
     return (
-        f"📊 لوحة إحصائيات @ISLAMOV2BOT (FIFA 85)\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"💰 الرصيد: {br.units:+.2f}u\n"
-        f"✅ الانتصارات: {br.wins} | ❌ الخسائر: {br.losses}\n"
-        f"🚦 الحالة: {'نشط' if can_t else 'متوقف'} ({note})\n"
-        f"🧩 حجم التراكمي: {acca_size} مباريات\n"
-        f"📋 المباريات المحللة: {picks_count} | التراكميات: {accas_count}"
+        f"📊 إحصائيات @ISLAMOV2BOT (FIFA 85)\n"
+        f"💰 الرصيد: {br.units:+.2f}u ({note})\n"
+        f"🚦 الحالة: {'نشط' if can_t else 'متوقف'}\n"
+        f"🧩 التراكميات: {len(accas)} (✅ {won_c} | ❌ {lost_c} | ⏳ {pend_c})\n"
+        f"🗄️ مباريات مخزنة بانتظار التراكمي: {stored_unused}"
     )
 
 
@@ -698,6 +740,7 @@ def settings_keyboard(acca_size: int) -> dict:
             [
                 {"text": f"{'✅ ' if acca_size == 2 else ''}تراكمي 2", "callback_data": "cfg:size:2"},
                 {"text": f"{'✅ ' if acca_size == 3 else ''}تراكمي 3", "callback_data": "cfg:size:3"},
+                {"text": f"{'✅ ' if acca_size == 4 else ''}تراكمي 4", "callback_data": "cfg:size:4"},
             ],
             [
                 {"text": "🔄 تصفير الجلسة", "callback_data": "cfg:reset"},
@@ -721,54 +764,66 @@ def process_updates(state: dict) -> None:
             cb_id = str(cb.get("id") or "")
             data_str = str(cb.get("data") or "")
             chat_id = str(((cb.get("message") or {}).get("chat") or {}).get("id") or DEFAULT_CHAT_ID)
+            br = BankrollState.from_dict(state.get("bankroll"))
 
-            if data_str.startswith("settle:"):
-                _, kind, item_id, outcome = data_str.split(":", 3)
+            if data_str.startswith("leg:"):
+                _, acca_id_s, leg_idx_s, outcome = data_str.split(":", 3)
+                leg_idx = int(leg_idx_s) - 1
+                target_acca = None
+                for a in reversed(state.get("accumulators") or []):
+                    if str(a.get("id")) == acca_id_s:
+                        target_acca = a
+                        break
+                if target_acca and 0 <= leg_idx < len(target_acca.get("legs") or []):
+                    target_acca["legs"][leg_idx]["status"] = "WON" if outcome == "win" else "LOST"
+                    recalculate_acca_status(target_acca, br)
+                    state["bankroll"] = br.to_dict()
+                    tg_answer_callback(cb_id, "تم تحديث حالة المباراة")
+                    tg_send(
+                        format_acca_message(target_acca),
+                        chat_id=chat_id,
+                        reply_markup=acca_inline_keyboard(target_acca),
+                    )
+
+            elif data_str.startswith("acca:"):
+                _, acca_id_s, outcome = data_str.split(":", 2)
                 won = outcome == "win"
-                br = BankrollState.from_dict(state.get("bankroll"))
-                br.settle(won)
-                state["bankroll"] = br.to_dict()
+                target_acca = None
+                for a in reversed(state.get("accumulators") or []):
+                    if str(a.get("id")) == acca_id_s:
+                        target_acca = a
+                        break
+                if target_acca:
+                    for leg in target_acca.get("legs") or []:
+                        leg["status"] = "WON" if won else "LOST"
+                    recalculate_acca_status(target_acca, br)
+                    state["bankroll"] = br.to_dict()
+                    tg_answer_callback(cb_id, "تم تسجيل النتيجة")
+                    tg_send(
+                        f"{format_acca_message(target_acca)}\n💰 الرصيد الحالي: {br.units:+.2f}u",
+                        chat_id=chat_id,
+                        reply_markup=acca_inline_keyboard(target_acca),
+                    )
 
-                if kind == "acca":
-                    for acca in reversed(state.get("accumulators") or []):
-                        if str(acca.get("id")) == item_id:
-                            acca["status"] = "WON" if won else "LOST"
-                            break
-                elif kind == "pick":
-                    for pk in reversed(state.get("recent_picks") or []):
-                        if str(pk.get("id")) == item_id:
-                            pk["status"] = "WON" if won else "LOST"
-                            break
-
-                tg_answer_callback(cb_id, "تم تسجيل الفوز" if won else "تم تسجيل الخسارة")
-                tg_send(
-                    f"{'✅ تم تسجيل الفوز' if won else '❌ تم تسجيل الخسارة'} #{item_id}\n"
-                    f"💰 الرصيد الجديد: {br.units:+.2f}u",
-                    chat_id=chat_id,
-                    reply_markup=MAIN_KEYBOARD,
-                )
+            elif data_str.startswith("mon:"):
+                acca_id_s = data_str.split(":", 1)[1]
+                tg_answer_callback(cb_id, "تحديث حالة المراقبة")
+                send_monitor_summary(state, chat_id=chat_id, acca_id=acca_id_s)
 
             elif data_str.startswith("cfg:size:"):
                 new_size = int(data_str.split(":", 2)[2])
                 state["acca_size"] = new_size
                 tg_answer_callback(cb_id, f"تم ضبط التراكمي على {new_size}")
-                tg_send(
-                    f"⚙️ تم ضبط حجم التراكمي على {new_size} مباريات.",
-                    chat_id=chat_id,
-                    reply_markup=MAIN_KEYBOARD,
-                )
+                tg_send(f"⚙️ تم ضبط حجم التراكمي على {new_size} مباريات.", chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
 
             elif data_str == "cfg:reset":
-                br = BankrollState.from_dict(state.get("bankroll"))
                 br.reset_session()
                 state["bankroll"] = br.to_dict()
                 state["seen_ids"] = []
+                state["stored_picks"] = []
                 tg_answer_callback(cb_id, "تم تصفير الجلسة")
-                tg_send(
-                    "🔄 تم تصفير الرصيد والإحصائيات وبدء جلسة جديدة.",
-                    chat_id=chat_id,
-                    reply_markup=MAIN_KEYBOARD,
-                )
+                tg_send("🔄 تم تصفير الرصيد والمباريات المخزنة.", chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
+
             continue
 
         msg = upd.get("message") or upd.get("channel_post") or {}
@@ -779,15 +834,19 @@ def process_updates(state: dict) -> None:
 
         if txt in ("/start", "/menu", BTN_STATS):
             tg_send(format_stats_message(state), chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
-        elif txt == BTN_SCAN:
-            sent_n = scan_fifa_matches(state, chat_id=chat_id, force_send=True)
-            tg_send(f"🔍 تم فحص وإرسال {sent_n} مباراة فيفا لم تبدأ بعد.", chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
-        elif txt == BTN_ACCA:
-            created_n = build_accumulators(state, chat_id=chat_id)
-            tg_send(f"🧩 تم إنشاء {created_n} قسيمة تراكمية جديدة.", chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
+        elif txt == BTN_BUILD_ACCA:
+            store_fifa_matches_silently(state)
+            created = build_accumulators_when_ready(state, chat_id=chat_id)
+            tg_send(
+                f"🧩 تم إنشاء {created} تراكمي جديد." if created else "🗄️ المباريات تُخزّن بصمت، وبانتظار اكتمال العدد المطلوب للتراكمي.",
+                chat_id=chat_id,
+                reply_markup=MAIN_KEYBOARD,
+            )
+        elif txt == BTN_MONITOR:
+            send_monitor_summary(state, chat_id=chat_id)
         elif txt == BTN_SETTINGS:
             acca_size = int(state.get("acca_size") or 3)
-            tg_send("⚙️ اختر إعداد التراكمي أو تصفير الجلسة:", chat_id=chat_id, reply_markup=settings_keyboard(acca_size))
+            tg_send("⚙️ إعدادات التراكمي والجلسة:", chat_id=chat_id, reply_markup=settings_keyboard(acca_size))
 
 
 def main() -> None:
@@ -795,11 +854,13 @@ def main() -> None:
         "acca_size": 3,
         "bankroll": BankrollState().to_dict(),
     })
+    tg_api_call("deleteWebhook", {"drop_pending_updates": False})
+
     while True:
         try:
             process_updates(state)
-            scan_fifa_matches(state, chat_id=DEFAULT_CHAT_ID, force_send=False)
-            build_accumulators(state, chat_id=DEFAULT_CHAT_ID)
+            store_fifa_matches_silently(state)
+            build_accumulators_when_ready(state, chat_id=DEFAULT_CHAT_ID)
             save_json(STATE_FILE, state)
         except Exception as exc:
             print(f"[{datetime.now().strftime('%H:%M:%S')}] Error: {exc}")
