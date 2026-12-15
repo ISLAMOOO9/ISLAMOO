@@ -2,7 +2,7 @@ import json
 import os
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
@@ -45,7 +45,7 @@ DEFAULT_CHAT_ID = os.environ.get(
     "-1005841616300",
 ).strip()
 
-STATE_FILE = "islamov2_silent_acca_state.json"
+STATE_FILE = "islamov2_category_picker_state.json"
 COOKIE_FILE = "coinplay_cookie.txt"
 POLL_INTERVAL_SECONDS = 5
 TG_MAX_MESSAGE_LEN = 4096
@@ -60,15 +60,14 @@ PENALTY_KEYWORDS = (
     "ترجيح",
 )
 
-BTN_BUILD_ACCA = "🧩 بناء تراكمي الآن"
-BTN_MONITOR = "👁️ مراقبة التراكميات"
-BTN_STATS = "📊 الرصيد والإحصائيات"
-BTN_SETTINGS = "⚙️ الإعدادات"
+BTN_CATEGORIES = "🏆 بطولات فيفا"
+BTN_REFRESH = "🔄 تحديث الآن"
+BTN_BANKROLL = "💰 الرصيد"
 
 MAIN_KEYBOARD = {
     "keyboard": [
-        [{"text": BTN_BUILD_ACCA}, {"text": BTN_MONITOR}],
-        [{"text": BTN_STATS}, {"text": BTN_SETTINGS}],
+        [{"text": BTN_CATEGORIES}, {"text": BTN_REFRESH}],
+        [{"text": BTN_BANKROLL}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
@@ -113,50 +112,21 @@ class BankrollState:
     units: float = 0.0
     wins: int = 0
     losses: int = 0
-    consecutive_losses: int = 0
-    cooldown_matches_left: int = 0
-    stop_loss: float = -10.0
-    take_profit: float = 5.0
     stake_per_match: float = 1.0
-
-    def can_trade(self) -> Tuple[bool, str]:
-        if self.units <= self.stop_loss:
-            return False, f"Stop-Loss ({self.units:+.2f}u <= {self.stop_loss:+.2f}u)"
-        if self.units >= self.take_profit:
-            return False, f"Take-Profit ({self.units:+.2f}u >= {self.take_profit:+.2f}u)"
-        if self.cooldown_matches_left > 0:
-            return False, f"Cooldown ({self.cooldown_matches_left} متبقي)"
-        return True, "نشط"
 
     def settle(self, won: bool) -> None:
         if won:
             self.units += self.stake_per_match
             self.wins += 1
-            self.consecutive_losses = 0
         else:
             self.units -= self.stake_per_match
             self.losses += 1
-            self.consecutive_losses += 1
-            if self.consecutive_losses >= 2:
-                self.cooldown_matches_left = 2
-                self.consecutive_losses = 0
-
-    def reset_session(self) -> None:
-        self.units = 0.0
-        self.wins = 0
-        self.losses = 0
-        self.consecutive_losses = 0
-        self.cooldown_matches_left = 0
 
     def to_dict(self) -> dict:
         return {
             "units": self.units,
             "wins": self.wins,
             "losses": self.losses,
-            "consecutive_losses": self.consecutive_losses,
-            "cooldown_matches_left": self.cooldown_matches_left,
-            "stop_loss": self.stop_loss,
-            "take_profit": self.take_profit,
             "stake_per_match": self.stake_per_match,
         }
 
@@ -167,10 +137,6 @@ class BankrollState:
             units=float(d.get("units", 0.0)),
             wins=int(d.get("wins", 0)),
             losses=int(d.get("losses", 0)),
-            consecutive_losses=int(d.get("consecutive_losses", 0)),
-            cooldown_matches_left=int(d.get("cooldown_matches_left", 0)),
-            stop_loss=float(d.get("stop_loss", -10.0)),
-            take_profit=float(d.get("take_profit", 5.0)),
             stake_per_match=float(d.get("stake_per_match", 1.0)),
         )
 
@@ -328,47 +294,37 @@ def build_base_markets(mode: str = "fifa_4x4", seed: int = 42) -> Dict[str, Tupl
         return round(max(low, min(high, base * scale * rng.uniform(0.93, 1.07))), 2)
 
     return {
-        "1x2_1": ("1x2", "Match Winner - Team 1", j(2.10)),
-        "1x2_x": ("1x2", "Match Winner - Draw", j(3.80)),
-        "1x2_2": ("1x2", "Match Winner - Team 2", j(2.65)),
-        "dc_1x": ("Double Chance", "Double Chance 1X", j(1.40)),
-        "dc_12": ("Double Chance", "Double Chance 12", j(1.28)),
-        "dc_x2": ("Double Chance", "Double Chance X2", j(1.55)),
-        "btts_1_y": ("BTTS", "Both 1+ Goals - Yes", j(1.32)),
-        "btts_2_y": ("BTTS", "Both 2+ Goals - Yes", j(2.15)),
-        "btts_6_y": ("BTTS", "Both 6+ Goals - Yes", j(5.20)),
-        "btts_7_y": ("BTTS", "Both 7+ Goals - Yes", j(7.60)),
-        "hcp_1_m15": ("Handicap", "Team 1 Handicap -1.5", j(2.45)),
-        "hcp_2_m15": ("Handicap", "Team 2 Handicap -1.5", j(3.10)),
-        "it1_o15": ("IT1", "Team 1 Over 1.5", j(1.50)),
-        "it1_o25": ("IT1", "Team 1 Over 2.5", j(2.35)),
-        "it1_o60": ("IT1", "Team 1 >= 6 Goals", j(4.90)),
-        "it2_o15": ("IT2", "Team 2 Over 1.5", j(1.62)),
-        "it2_o25": ("IT2", "Team 2 Over 2.5", j(2.65)),
-        "it2_o60": ("IT2", "Team 2 >= 6 Goals", j(5.50)),
-        "tot_o25": ("Total", "Total Over 2.5", j(1.48)),
-        "tot_o35": ("Total", "Total Over 3.5", j(1.88)),
-        "tot_o45": ("Total", "Total Over 4.5", j(2.45)),
-        "tot_o55": ("Total", "Total Over 5.5", j(3.30)),
-        "tot_o65": ("Total", "Total Over 6.5", j(1.65)),
-        "tot_o75": ("Total", "Total Over 7.5", j(2.10)),
-        "tot_o135": ("Total", "Total Over 13.5", j(1.96)),
-        "tot_o145": ("Total", "Total Over 14.5", j(2.08)),
-        "woh_1": ("Wins One Half", "Team 1 Wins One Half", j(1.45)),
-        "woh_2": ("Wins One Half", "Team 2 Wins One Half", j(1.58)),
-        "wbh_1": ("Wins Both Halves", "Team 1 Wins Both Halves", j(4.40)),
-        "wbh_2": ("Wins Both Halves", "Team 2 Wins Both Halves", j(5.60)),
-        "hm_1_1": ("Half-Match", "Half-Match P1/P1", j(3.10)),
-        "h1_1x2_1": ("Half1 Full", "H1 Winner - Team 1", j(2.45)),
-        "h1_1x2_2": ("Half1 Full", "H1 Winner - Team 2", j(2.95)),
-        "h1_tot_o15": ("Half1 Full", "H1 Over 1.5", j(2.05)),
-        "h1_btts_y": ("Half1 Full", "H1 BTTS Yes", j(2.75)),
-        "h2_1x2_1": ("Half2 Full", "H2 Winner - Team 1", j(2.40)),
-        "h2_1x2_2": ("Half2 Full", "H2 Winner - Team 2", j(2.85)),
-        "h2_tot_o15": ("Half2 Full", "H2 Over 1.5", j(1.92)),
-        "h2_btts_y": ("Half2 Full", "H2 BTTS Yes", j(2.55)),
-        "et_3": ("Exact Total", "Exact Total 3 Goals", j(4.50)),
-        "et_4": ("Exact Total", "Exact Total 4 Goals", j(4.80)),
+        "1x2_1": ("1x2", "فوز الفريق الأول (1)", j(2.10)),
+        "1x2_x": ("1x2", "تعادل (X)", j(3.80)),
+        "1x2_2": ("1x2", "فوز الفريق الثاني (2)", j(2.65)),
+        "dc_1x": ("Double Chance", "فرصة مزدوجة 1X", j(1.40)),
+        "dc_12": ("Double Chance", "فرصة مزدوجة 12", j(1.28)),
+        "dc_x2": ("Double Chance", "فرصة مزدوجة X2", j(1.55)),
+        "btts_1_y": ("BTTS", "كلا الفريقين يسجل +1", j(1.32)),
+        "btts_2_y": ("BTTS", "كلا الفريقين يسجل +2", j(2.15)),
+        "btts_6_y": ("BTTS", "كلا الفريقين يسجل +6", j(5.20)),
+        "hcp_1_m15": ("Handicap", "هانديكاب الفريق الأول -1.5", j(2.45)),
+        "hcp_2_m15": ("Handicap", "هانديكاب الفريق الثاني -1.5", j(3.10)),
+        "it1_o15": ("IT1", "أهداف الفريق الأول فوق 1.5", j(1.50)),
+        "it1_o25": ("IT1", "أهداف الفريق الأول فوق 2.5", j(2.35)),
+        "it2_o15": ("IT2", "أهداف الفريق الثاني فوق 1.5", j(1.62)),
+        "it2_o25": ("IT2", "أهداف الفريق الثاني فوق 2.5", j(2.65)),
+        "tot_o25": ("Total", "إجمالي الأهداف فوق 2.5", j(1.48)),
+        "tot_o35": ("Total", "إجمالي الأهداف فوق 3.5", j(1.88)),
+        "tot_o45": ("Total", "إجمالي الأهداف فوق 4.5", j(2.45)),
+        "tot_o55": ("Total", "إجمالي الأهداف فوق 5.5", j(3.30)),
+        "tot_o65": ("Total", "إجمالي الأهداف فوق 6.5", j(1.65)),
+        "tot_o75": ("Total", "إجمالي الأهداف فوق 7.5", j(2.10)),
+        "tot_o135": ("Total", "إجمالي الأهداف فوق 13.5", j(1.96)),
+        "tot_o145": ("Total", "إجمالي الأهداف فوق 14.5", j(2.08)),
+        "woh_1": ("Wins One Half", "الفريق الأول يفوز بشوط واحد", j(1.45)),
+        "woh_2": ("Wins One Half", "الفريق الثاني يفوز بشوط واحد", j(1.58)),
+        "h1_1x2_1": ("Half1 Full", "الفائز بالشوط الأول - الفريق 1", j(2.45)),
+        "h1_1x2_2": ("Half1 Full", "الفائز بالشوط الأول - الفريق 2", j(2.95)),
+        "h1_tot_o15": ("Half1 Full", "أهداف الشوط الأول فوق 1.5", j(2.05)),
+        "h2_1x2_1": ("Half2 Full", "الفائز بالشوط الثاني - الفريق 1", j(2.40)),
+        "h2_1x2_2": ("Half2 Full", "الفائز بالشوط الثاني - الفريق 2", j(2.85)),
+        "h2_tot_o15": ("Half2 Full", "أهداف الشوط الثاني فوق 1.5", j(1.92)),
     }
 
 
@@ -403,21 +359,21 @@ def extract_live_markets(g: dict, ev_json: dict | None) -> Dict[str, Tuple[str, 
         p = it.get("P") if "P" in it else it.get("parameter")
 
         if t == 1:
-            markets["1x2_1"] = ("1x2", "Match Winner - Team 1", odd)
+            markets["1x2_1"] = ("1x2", "فوز الفريق الأول (1)", odd)
         elif t == 2:
-            markets["1x2_x"] = ("1x2", "Match Winner - Draw", odd)
+            markets["1x2_x"] = ("1x2", "تعادل (X)", odd)
         elif t == 3:
-            markets["1x2_2"] = ("1x2", "Match Winner - Team 2", odd)
+            markets["1x2_2"] = ("1x2", "فوز الفريق الثاني (2)", odd)
         elif t == 4:
-            markets["dc_1x"] = ("Double Chance", "Double Chance 1X", odd)
+            markets["dc_1x"] = ("Double Chance", "فرصة مزدوجة 1X", odd)
         elif t == 5:
-            markets["dc_12"] = ("Double Chance", "Double Chance 12", odd)
+            markets["dc_12"] = ("Double Chance", "فرصة مزدوجة 12", odd)
         elif t == 6:
-            markets["dc_x2"] = ("Double Chance", "Double Chance X2", odd)
+            markets["dc_x2"] = ("Double Chance", "فرصة مزدوجة X2", odd)
         elif t == 7 and p == -1.5:
-            markets["hcp_1_m15"] = ("Handicap", "Team 1 Handicap -1.5", odd)
+            markets["hcp_1_m15"] = ("Handicap", "هانديكاب الفريق الأول -1.5", odd)
         elif t == 8 and p == -1.5:
-            markets["hcp_2_m15"] = ("Handicap", "Team 2 Handicap -1.5", odd)
+            markets["hcp_2_m15"] = ("Handicap", "هانديكاب الفريق الثاني -1.5", odd)
         elif t in (9, 10) and p is not None:
             try:
                 key = f"{'tot_o' if t == 9 else 'tot_u'}{int(round(float(p) * 10))}"
@@ -446,11 +402,10 @@ def extract_live_markets(g: dict, ev_json: dict | None) -> Dict[str, Tuple[str, 
     return markets
 
 
-def analyze_match(
+def rank_match_options(
     raw_markets: Dict[str, Tuple[str, str, float]],
     mode: str = "fifa_4x4",
-    bankroll: Optional[BankrollState] = None,
-) -> Tuple[Optional[MarketEntry], str]:
+) -> List[MarketEntry]:
     entries: Dict[str, MarketEntry] = {}
     group_imp_sums: Dict[str, float] = {}
 
@@ -480,9 +435,7 @@ def analyze_match(
     for mid, e in entries.items():
         p_true = e.fair_prob
         if mid == "btts_6_y":
-            p_true = min(0.95, fair_or("it1_o60", 0.18) * fair_or("it2_o60", 0.16) + 0.06)
-        elif mid == "btts_7_y":
-            p_true = min(0.95, fair_or("it1_o60", 0.14) * fair_or("it2_o60", 0.12) + 0.09)
+            p_true = min(0.95, fair_or("it1_o15", 0.55) * fair_or("it2_o15", 0.50) + 0.05)
         elif mid == "hcp_1_m15":
             p_true = min(0.95, p_win_1 * hcp_factor + 0.03)
         elif mid == "hcp_2_m15":
@@ -499,15 +452,15 @@ def analyze_match(
         e.ev = (e.p_true * e.odd) - 1.0
 
     linkage_map: Dict[str, List[str]] = {
-        "1x2_1": ["dc_1x", "dc_12", "hcp_1_m15", "woh_1", "wbh_1", "hm_1_1"],
-        "1x2_2": ["dc_12", "dc_x2", "hcp_2_m15", "woh_2", "wbh_2"],
+        "1x2_1": ["dc_1x", "dc_12", "hcp_1_m15", "woh_1", "h1_1x2_1", "h2_1x2_1"],
+        "1x2_2": ["dc_12", "dc_x2", "hcp_2_m15", "woh_2", "h1_1x2_2", "h2_1x2_2"],
         "tot_o25": ["tot_o35", "tot_o45", "tot_o55", "btts_1_y", "btts_2_y", "h1_tot_o15", "h2_tot_o15"],
-        "tot_o35": ["tot_o45", "tot_o55", "btts_2_y", "btts_6_y", "h1_tot_o15", "h2_tot_o15"],
-        "tot_o65": ["tot_o75", "btts_2_y", "btts_6_y", "h1_tot_o15", "h2_tot_o15"],
-        "btts_1_y": ["btts_2_y", "tot_o25", "tot_o35", "h1_btts_y", "h2_btts_y", "et_3"],
-        "btts_2_y": ["btts_6_y", "tot_o35", "tot_o45", "h1_btts_y", "h2_btts_y", "et_4"],
-        "it1_o15": ["it1_o25", "it1_o60", "btts_1_y", "1x2_1", "woh_1", "h1_1x2_1"],
-        "it2_o15": ["it2_o25", "it2_o60", "btts_1_y", "1x2_2", "woh_2", "h1_1x2_2"],
+        "tot_o35": ["tot_o45", "tot_o55", "btts_2_y", "h1_tot_o15", "h2_tot_o15"],
+        "tot_o65": ["tot_o75", "btts_2_y", "h1_tot_o15", "h2_tot_o15"],
+        "btts_1_y": ["btts_2_y", "tot_o25", "tot_o35", "h1_tot_o15", "h2_tot_o15"],
+        "btts_2_y": ["tot_o35", "tot_o45", "h1_tot_o15", "h2_tot_o15"],
+        "it1_o15": ["it1_o25", "btts_1_y", "1x2_1", "woh_1", "h1_1x2_1"],
+        "it2_o15": ["it2_o25", "btts_1_y", "1x2_2", "woh_2", "h1_1x2_2"],
     }
     rev_links: Dict[str, int] = {k: 0 for k in entries}
     for src, targets in linkage_map.items():
@@ -517,236 +470,139 @@ def analyze_match(
             if t in rev_links:
                 rev_links[t] += 1
 
-    can_trade, br_note = bankroll.can_trade() if bankroll else (True, "نشط")
-    eligible: List[MarketEntry] = []
+    ranked: List[MarketEntry] = []
     for mid, e in entries.items():
         e.linked_count = rev_links.get(mid, 0)
         e.max_lose = bucket_max_lose(e.odd)
-        if e.odd >= 1.60 and e.ev > 0.0 and e.linked_count >= 5 and (e.overround <= 1.22 or e.ev >= 0.20):
-            e.score = e.ev * (1.0 / e.max_lose)
-            e.reason = f"EV={e.ev*100:+.1f}% | P_True={e.p_true:.1%}"
-            eligible.append(e)
+        e.score = e.ev * (1.0 / e.max_lose)
+        e.reason = (
+            f"P_True={e.p_true*100:.1f}% | EV={e.ev*100:+.1f}% | "
+            f"BE={e.break_even:.2f} | روابط={e.linked_count}"
+        )
+        ranked.append(e)
 
-    if not can_trade:
-        return None, f"متوقف: {br_note}"
-    if not eligible:
-        return None, "لا يوجد خيار مؤهل"
-    eligible.sort(key=lambda x: x.score, reverse=True)
-    return eligible[0], br_note
+    strong = [x for x in ranked if x.odd >= 1.45 and x.ev > 0.0]
+    pool = strong if strong else sorted(ranked, key=lambda x: x.odd, reverse=True)
+    pool.sort(key=lambda x: x.score, reverse=True)
+    return pool
 
 
-def store_fifa_matches_silently(state: dict) -> int:
-    """
-    يسحب المباريات ويخزنها بصمت دون إرسال رسائل للمباريات الفردية.
-    """
-    feed_url = f"{BASE_URL}{FIFA_FEED_PATH}"
+def refresh_categories_catalog(state: dict) -> Dict[str, List[dict]]:
     headers = dict(DEFAULT_HEADERS)
     cookie = load_cookie()
     if cookie:
         headers["Cookie"] = cookie
 
-    data = http_get_json(feed_url, headers=headers)
+    data = http_get_json(f"{BASE_URL}{FIFA_FEED_PATH}", headers=headers)
     raw_list = data.get("Value") if isinstance(data, dict) and isinstance(data.get("Value"), list) else []
 
-    bankroll = BankrollState.from_dict(state.get("bankroll"))
-    seen_ids: set[str] = set(state.get("seen_ids") or [])
-    stored_picks: List[dict] = list(state.get("stored_picks") or [])
-    added = 0
+    categories: Dict[str, List[dict]] = {}
+    matches_cache: Dict[str, dict] = {}
 
     for g in raw_list:
         if not is_not_started_match(g):
             continue
         gid = str(g["I"])
-        if gid in seen_ids:
-            continue
+        league = str(g.get("L") or g.get("LE") or "بطولة فيفا").strip()
+        opp1 = str(g.get("O1") or g.get("O1E") or "الفريق 1").strip()
+        opp2 = str(g.get("O2") or g.get("O2E") or "الفريق 2").strip()
+        starts_in = str((g.get("SC") or {}).get("SLS") or "قبل البدء").strip()
 
-        ev_id = get_events_game_id(g)
-        ev_json = http_get_json(f"{BASE_URL}{EVENTS_PATH_TMPL.format(game_id=ev_id)}", headers=headers)
-        time.sleep(0.1)
+        item = {
+            "game_id": gid,
+            "events_id": get_events_game_id(g),
+            "league": league,
+            "opp1": opp1,
+            "opp2": opp2,
+            "match_label": f"{opp1} × {opp2}",
+            "starts_in": starts_in,
+            "raw": g,
+        }
+        categories.setdefault(league, []).append(item)
+        matches_cache[gid] = item
 
-        opp1 = str(g.get("O1") or g.get("O1E") or "Team 1").strip()
-        opp2 = str(g.get("O2") or g.get("O2E") or "Team 2").strip()
-        league = str(g.get("L") or g.get("LE") or "FIFA").strip()
-        mode = "fifa_3x3" if "3x3" in league.lower() else "football"
-
-        best, _ = analyze_match(extract_live_markets(g, ev_json), mode=mode, bankroll=bankroll)
-        seen_ids.add(gid)
-
-        if best:
-            pick_id = len(stored_picks) + 1
-            stored_picks.append({
-                "id": pick_id,
-                "game_id": gid,
-                "league": league,
-                "match": f"{opp1} vs {opp2}",
-                "market": best.name,
-                "odd": round(best.odd, 2),
-                "ev": round(best.ev, 4),
-                "used": False,
-            })
-            added += 1
-
-    state["seen_ids"] = list(seen_ids)[-1000:]
-    state["stored_picks"] = stored_picks[-300:]
-    return added
+    state["categories"] = categories
+    state["matches_cache"] = matches_cache
+    return categories
 
 
-def format_acca_message(acca: dict) -> str:
-    status_icon = {
-        "PENDING": "⏳ قيد المتابعة",
-        "WON": "✅ فاز بالكامل",
-        "LOST": "❌ خسر",
-    }.get(str(acca.get("status") or "PENDING"), "⏳ قيد المتابعة")
-
-    lines = [
-        f"🧩 تراكمي #{acca['id']} — {status_icon}",
-        f"📈 إجمالي Odd: {float(acca['total_odd']):.2f}",
-        "",
-    ]
-    for idx, leg in enumerate(acca.get("legs") or [], start=1):
-        st = leg.get("status") or "PENDING"
-        icon = "⏳" if st == "PENDING" else ("✅" if st == "WON" else "❌")
-        lines.append(f"{idx}. {icon} {leg['match']} | {leg['market']} @ {float(leg['odd']):.2f}")
-    return "\n".join(lines)
-
-
-def acca_inline_keyboard(acca: dict) -> dict:
-    acca_id = acca["id"]
+def categories_keyboard(categories: Dict[str, List[dict]]) -> dict:
+    cat_names = list(categories.keys())
     rows = []
-    leg_btns = []
-    for idx, leg in enumerate(acca.get("legs") or [], start=1):
-        leg_btns.append({"text": f"✅ {idx}", "callback_data": f"leg:{acca_id}:{idx}:win"})
-        leg_btns.append({"text": f"❌ {idx}", "callback_data": f"leg:{acca_id}:{idx}:loss"})
-    for i in range(0, len(leg_btns), 4):
-        rows.append(leg_btns[i:i + 4])
-    rows.append([
-        {"text": "👁️ مراقبة التراكمي", "callback_data": f"mon:{acca_id}"},
-        {"text": "✅ فاز الكل", "callback_data": f"acca:{acca_id}:win"},
-        {"text": "❌ خسر الكل", "callback_data": f"acca:{acca_id}:loss"},
-    ])
+    for idx, cname in enumerate(cat_names[:16]):
+        count_m = len(categories[cname])
+        rows.append([{
+            "text": f"🏆 {cname[:34]} ({count_m})",
+            "callback_data": f"cat:{idx}",
+        }])
+    if not rows:
+        rows.append([{"text": "🔄 تحديث البطولات", "callback_data": "refresh_cats"}])
     return {"inline_keyboard": rows}
 
 
-def build_accumulators_when_ready(state: dict, chat_id: str | None = None) -> int:
-    acca_size = int(state.get("acca_size") or 3)
-    stored_picks: List[dict] = list(state.get("stored_picks") or [])
-    accumulators: List[dict] = list(state.get("accumulators") or [])
+def matches_in_category_keyboard(cat_idx: int, matches: List[dict]) -> dict:
+    rows = []
+    for m_idx, m in enumerate(matches[:18]):
+        rows.append([{
+            "text": f"⚽ {m['match_label']} [{m['starts_in']}]",
+            "callback_data": f"pick:{cat_idx}:{m_idx}",
+        }])
+    rows.append([{"text": "⬅️ رجوع للبطولات", "callback_data": "back_cats"}])
+    return {"inline_keyboard": rows}
 
-    available = [p for p in stored_picks if not p.get("used")]
-    created = 0
 
-    while len(available) >= acca_size:
-        batch = available[:acca_size]
-        available = available[acca_size:]
-        total_odd = 1.0
-        legs = []
-        for item in batch:
-            item["used"] = True
-            total_odd *= float(item["odd"])
-            legs.append({
-                "match": item["match"],
-                "market": item["market"],
-                "odd": float(item["odd"]),
-                "status": "PENDING",
-            })
+def analyze_single_match_message(state: dict, game_id: str) -> Tuple[str, dict]:
+    headers = dict(DEFAULT_HEADERS)
+    cookie = load_cookie()
+    if cookie:
+        headers["Cookie"] = cookie
 
-        acca_id = len(accumulators) + 1
-        acca = {
-            "id": acca_id,
-            "total_odd": round(total_odd, 2),
-            "status": "PENDING",
-            "settled_bankroll": False,
-            "legs": legs,
-        }
-        accumulators.append(acca)
-        created += 1
+    cache = state.get("matches_cache") or {}
+    m_info = cache.get(str(game_id))
+    if not m_info:
+        return "تعذر العثور على المباراة، حدّث البطولات أولاً.", categories_keyboard(state.get("categories") or {})
 
-        tg_send(
-            format_acca_message(acca),
-            chat_id=chat_id,
-            reply_markup=acca_inline_keyboard(acca),
+    g = m_info.get("raw") or {}
+    ev_id = str(m_info.get("events_id") or game_id)
+    ev_json = http_get_json(f"{BASE_URL}{EVENTS_PATH_TMPL.format(game_id=ev_id)}", headers=headers)
+
+    league = str(m_info.get("league") or "FIFA")
+    mode = "fifa_3x3" if "3x3" in league.lower() else "football"
+    ranked = rank_match_options(extract_live_markets(g, ev_json), mode=mode)
+    best = ranked[0] if ranked else None
+    second = ranked[1] if len(ranked) > 1 else None
+
+    if not best:
+        return (
+            f"⚽ {m_info['match_label']}\n🏆 {league}\nلا تتوفر خيارات كافية للتحليل حالياً.",
+            {"inline_keyboard": [[{"text": "⬅️ رجوع للبطولات", "callback_data": "back_cats"}]]},
         )
 
-    state["stored_picks"] = stored_picks[-300:]
-    state["accumulators"] = accumulators[-150:]
-    return created
+    net_profit = best.odd - 1.0
+    lines = [
+        f"🎯 أفضل خيار للعب عليه:",
+        f"⚽ المباراة: {m_info['match_label']}",
+        f"🏆 البطولة: {league}",
+        f"⏱️ الوقت: {m_info['starts_in']}",
+        f"━━━━━━━━━━━━━━━━━━━━",
+        f"✅ الخيار الأفضل: {best.name}",
+        f"📈 Odd: {best.odd:.2f} | صافي ربح الوحدة: +{net_profit:.2f}u",
+        f"📊 {best.reason}",
+    ]
+    if second:
+        lines.append("")
+        lines.append(f"🔹 بديل ثانٍ: {second.name} @ {second.odd:.2f} ({second.reason})")
 
-
-def recalculate_acca_status(acca: dict, bankroll: BankrollState) -> None:
-    legs = acca.get("legs") or []
-    statuses = [str(l.get("status") or "PENDING") for l in legs]
-
-    new_status = "PENDING"
-    if any(s == "LOST" for s in statuses):
-        new_status = "LOST"
-    elif len(statuses) > 0 and all(s == "WON" for s in statuses):
-        new_status = "WON"
-
-    prev_status = str(acca.get("status") or "PENDING")
-    acca["status"] = new_status
-
-    if not acca.get("settled_bankroll") and new_status in ("WON", "LOST"):
-        bankroll.settle(new_status == "WON")
-        acca["settled_bankroll"] = True
-    elif prev_status in ("WON", "LOST") and new_status == "PENDING":
-        # تراجع عن تسوية سابقة إذا عُدلت مباراة إلى PENDING
-        if prev_status == "WON":
-            bankroll.units -= bankroll.stake_per_match
-            bankroll.wins = max(0, bankroll.wins - 1)
-        elif prev_status == "LOST":
-            bankroll.units += bankroll.stake_per_match
-            bankroll.losses = max(0, bankroll.losses - 1)
-        acca["settled_bankroll"] = False
-
-
-def send_monitor_summary(state: dict, chat_id: str | None = None, acca_id: str | None = None) -> None:
-    accumulators: List[dict] = list(state.get("accumulators") or [])
-    if not accumulators:
-        tg_send("لا توجد تراكميات منشأة حتى الآن.", chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
-        return
-
-    if acca_id is not None:
-        target = next((a for a in accumulators if str(a.get("id")) == str(acca_id)), None)
-        if target:
-            tg_send(format_acca_message(target), chat_id=chat_id, reply_markup=acca_inline_keyboard(target))
-            return
-
-    latest_list = list(reversed(accumulators))[:5]
-    for acca in latest_list:
-        tg_send(format_acca_message(acca), chat_id=chat_id, reply_markup=acca_inline_keyboard(acca))
-
-
-def format_stats_message(state: dict) -> str:
-    br = BankrollState.from_dict(state.get("bankroll"))
-    can_t, note = br.can_trade()
-    stored_unused = len([p for p in (state.get("stored_picks") or []) if not p.get("used")])
-    accas = list(state.get("accumulators") or [])
-    won_c = len([a for a in accas if a.get("status") == "WON"])
-    lost_c = len([a for a in accas if a.get("status") == "LOST"])
-    pend_c = len([a for a in accas if (a.get("status") or "PENDING") == "PENDING"])
-
-    return (
-        f"📊 إحصائيات @ISLAMOV2BOT (FIFA 85)\n"
-        f"💰 الرصيد: {br.units:+.2f}u ({note})\n"
-        f"🚦 الحالة: {'نشط' if can_t else 'متوقف'}\n"
-        f"🧩 التراكميات: {len(accas)} (✅ {won_c} | ❌ {lost_c} | ⏳ {pend_c})\n"
-        f"🗄️ مباريات مخزنة بانتظار التراكمي: {stored_unused}"
-    )
-
-
-def settings_keyboard(acca_size: int) -> dict:
-    return {
+    kb = {
         "inline_keyboard": [
             [
-                {"text": f"{'✅ ' if acca_size == 2 else ''}تراكمي 2", "callback_data": "cfg:size:2"},
-                {"text": f"{'✅ ' if acca_size == 3 else ''}تراكمي 3", "callback_data": "cfg:size:3"},
-                {"text": f"{'✅ ' if acca_size == 4 else ''}تراكمي 4", "callback_data": "cfg:size:4"},
+                {"text": "✅ سجل فوز (+1u)", "callback_data": f"br:win:{game_id}"},
+                {"text": "❌ سجل خسارة (-1u)", "callback_data": f"br:loss:{game_id}"},
             ],
-            [
-                {"text": "🔄 تصفير الجلسة", "callback_data": "cfg:reset"},
-            ],
+            [{"text": "⬅️ رجوع للبطولات", "callback_data": "back_cats"}],
         ]
     }
+    return "\n".join(lines), kb
 
 
 def process_updates(state: dict) -> None:
@@ -764,65 +620,56 @@ def process_updates(state: dict) -> None:
             cb_id = str(cb.get("id") or "")
             data_str = str(cb.get("data") or "")
             chat_id = str(((cb.get("message") or {}).get("chat") or {}).get("id") or DEFAULT_CHAT_ID)
-            br = BankrollState.from_dict(state.get("bankroll"))
 
-            if data_str.startswith("leg:"):
-                _, acca_id_s, leg_idx_s, outcome = data_str.split(":", 3)
-                leg_idx = int(leg_idx_s) - 1
-                target_acca = None
-                for a in reversed(state.get("accumulators") or []):
-                    if str(a.get("id")) == acca_id_s:
-                        target_acca = a
-                        break
-                if target_acca and 0 <= leg_idx < len(target_acca.get("legs") or []):
-                    target_acca["legs"][leg_idx]["status"] = "WON" if outcome == "win" else "LOST"
-                    recalculate_acca_status(target_acca, br)
-                    state["bankroll"] = br.to_dict()
-                    tg_answer_callback(cb_id, "تم تحديث حالة المباراة")
+            if data_str in ("back_cats", "refresh_cats"):
+                cats = refresh_categories_catalog(state)
+                tg_answer_callback(cb_id, "تم تحديث البطولات")
+                tg_send(
+                    f"🏆 اختر البطولة ({len(cats)} متاحة):",
+                    chat_id=chat_id,
+                    reply_markup=categories_keyboard(cats),
+                )
+
+            elif data_str.startswith("cat:"):
+                cat_idx = int(data_str.split(":", 1)[1])
+                cats = state.get("categories") or {}
+                cat_names = list(cats.keys())
+                if 0 <= cat_idx < len(cat_names):
+                    cname = cat_names[cat_idx]
+                    mlist = cats[cname]
+                    tg_answer_callback(cb_id, cname)
                     tg_send(
-                        format_acca_message(target_acca),
+                        f"🏆 {cname}\nاختر المباراة لتحليلها:",
                         chat_id=chat_id,
-                        reply_markup=acca_inline_keyboard(target_acca),
+                        reply_markup=matches_in_category_keyboard(cat_idx, mlist),
                     )
 
-            elif data_str.startswith("acca:"):
-                _, acca_id_s, outcome = data_str.split(":", 2)
-                won = outcome == "win"
-                target_acca = None
-                for a in reversed(state.get("accumulators") or []):
-                    if str(a.get("id")) == acca_id_s:
-                        target_acca = a
-                        break
-                if target_acca:
-                    for leg in target_acca.get("legs") or []:
-                        leg["status"] = "WON" if won else "LOST"
-                    recalculate_acca_status(target_acca, br)
-                    state["bankroll"] = br.to_dict()
-                    tg_answer_callback(cb_id, "تم تسجيل النتيجة")
-                    tg_send(
-                        f"{format_acca_message(target_acca)}\n💰 الرصيد الحالي: {br.units:+.2f}u",
-                        chat_id=chat_id,
-                        reply_markup=acca_inline_keyboard(target_acca),
-                    )
+            elif data_str.startswith("pick:"):
+                _, cat_idx_s, m_idx_s = data_str.split(":", 2)
+                cat_idx = int(cat_idx_s)
+                m_idx = int(m_idx_s)
+                cats = state.get("categories") or {}
+                cat_names = list(cats.keys())
+                if 0 <= cat_idx < len(cat_names):
+                    mlist = cats[cat_names[cat_idx]]
+                    if 0 <= m_idx < len(mlist):
+                        gid = str(mlist[m_idx]["game_id"])
+                        tg_answer_callback(cb_id, "جاري تحليل المباراة...")
+                        txt_out, kb_out = analyze_single_match_message(state, gid)
+                        tg_send(txt_out, chat_id=chat_id, reply_markup=kb_out)
 
-            elif data_str.startswith("mon:"):
-                acca_id_s = data_str.split(":", 1)[1]
-                tg_answer_callback(cb_id, "تحديث حالة المراقبة")
-                send_monitor_summary(state, chat_id=chat_id, acca_id=acca_id_s)
-
-            elif data_str.startswith("cfg:size:"):
-                new_size = int(data_str.split(":", 2)[2])
-                state["acca_size"] = new_size
-                tg_answer_callback(cb_id, f"تم ضبط التراكمي على {new_size}")
-                tg_send(f"⚙️ تم ضبط حجم التراكمي على {new_size} مباريات.", chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
-
-            elif data_str == "cfg:reset":
-                br.reset_session()
+            elif data_str.startswith("br:"):
+                _, outcome, _ = data_str.split(":", 2)
+                br = BankrollState.from_dict(state.get("bankroll"))
+                br.settle(outcome == "win")
                 state["bankroll"] = br.to_dict()
-                state["seen_ids"] = []
-                state["stored_picks"] = []
-                tg_answer_callback(cb_id, "تم تصفير الجلسة")
-                tg_send("🔄 تم تصفير الرصيد والمباريات المخزنة.", chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
+                tg_answer_callback(cb_id, "تم تحديث الرصيد")
+                tg_send(
+                    f"💰 تم تسجيل {'فوز ✅' if outcome == 'win' else 'خسارة ❌'}\n"
+                    f"الرصيد الحالي: {br.units:+.2f}u (✅ {br.wins} | ❌ {br.losses})",
+                    chat_id=chat_id,
+                    reply_markup=MAIN_KEYBOARD,
+                )
 
             continue
 
@@ -832,35 +679,33 @@ def process_updates(state: dict) -> None:
         if not txt:
             continue
 
-        if txt in ("/start", "/menu", BTN_STATS):
-            tg_send(format_stats_message(state), chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
-        elif txt == BTN_BUILD_ACCA:
-            store_fifa_matches_silently(state)
-            created = build_accumulators_when_ready(state, chat_id=chat_id)
+        if txt in ("/start", "/menu", BTN_CATEGORIES, BTN_REFRESH):
+            cats = refresh_categories_catalog(state)
             tg_send(
-                f"🧩 تم إنشاء {created} تراكمي جديد." if created else "🗄️ المباريات تُخزّن بصمت، وبانتظار اكتمال العدد المطلوب للتراكمي.",
+                f"🏆 بطولات فيفا ({len(cats)} بطولة جاهزة)\nاختر بطولة لعرض مبارياتها:",
+                chat_id=chat_id,
+                reply_markup=categories_keyboard(cats),
+            )
+        elif txt == BTN_BANKROLL:
+            br = BankrollState.from_dict(state.get("bankroll"))
+            tg_send(
+                f"💰 الرصيد: {br.units:+.2f}u\n✅ فوز: {br.wins} | ❌ خسارة: {br.losses}",
                 chat_id=chat_id,
                 reply_markup=MAIN_KEYBOARD,
             )
-        elif txt == BTN_MONITOR:
-            send_monitor_summary(state, chat_id=chat_id)
-        elif txt == BTN_SETTINGS:
-            acca_size = int(state.get("acca_size") or 3)
-            tg_send("⚙️ إعدادات التراكمي والجلسة:", chat_id=chat_id, reply_markup=settings_keyboard(acca_size))
 
 
 def main() -> None:
     state = load_json(STATE_FILE, {
-        "acca_size": 3,
         "bankroll": BankrollState().to_dict(),
     })
     tg_api_call("deleteWebhook", {"drop_pending_updates": False})
+    refresh_categories_catalog(state)
+    save_json(STATE_FILE, state)
 
     while True:
         try:
             process_updates(state)
-            store_fifa_matches_silently(state)
-            build_accumulators_when_ready(state, chat_id=DEFAULT_CHAT_ID)
             save_json(STATE_FILE, state)
         except Exception as exc:
             print(f"[{datetime.now().strftime('%H:%M:%S')}] Error: {exc}")
