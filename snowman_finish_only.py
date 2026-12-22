@@ -18,8 +18,32 @@ EVENTS_PATH_TMPL = (
     "?cfView=3&countEvents=250&country=8&fcountry=8&gameId={game_id}&gr=518&lng=ar_AE&ref=288"
 )
 
-TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
-DEFAULT_CHAT_ID = os.environ.get("TG_CHANNEL_ID", "").strip()
+DEFAULT_COOKIE = (
+    "typeBetNames=full; coefview=0; _ga=GA1.1.900544651.1795307418; "
+    "_ym_uid=1795307421848430833; _ym_d=1795307421; _gcl_au=1.1.1761369671.1795307421; "
+    "__user_id=uid-3588082060.5633251995; uplifto_vid=bc4e979f-5c2c-4154-848f-c8bc6d0cde04; "
+    "_cs_c=0; _fbp=fb.1.1795307428998.526040968895882046.AQYAAQMC; "
+    "che_g=9d93f746-63b5-e11c-dafd-173635432a3f; sh.session.id=c374ca03-1c79-4971-94e8-2583df8e67f9; "
+    "cur=USDT; afterRegistration=10; fatman_uuid=f1f6e6b2-fa52-4067-8cb9-7ca642994ccb; "
+    "right_side=right; uhash=ba2da71fcc9dc87ec4898eab0c703e44; firstAuthRedirect=1; "
+    "application_locale=ar; platform_type=desktop; v3fr=1; "
+    "_cs_id=d9c2f990-54c5-a890-fee1-f724c5273759.1795307429.20.1797194746.1797194327.1.1829471429918.1.x; "
+    "_ga_4ZQBC78SDY=GS2.1.s1797194319$o23$g1$t1797194948$j60$l0$h0; "
+    "_ga_N1MP920VBJ=GS2.1.s1797194320$o22$g1$t1797194948$j60$l0$h0; "
+    "visit=1-b9b2bdf6898d8b41cc9764735d2a5f052; SESSION=5176707fb5dd10644462bd2394a5f052; "
+    "completed_user_settings=true; tzo=0; ggru=188; lng=ar; flaglng=ar; "
+    "leftMenuClosedGroupsId=%5B%5D; new_view_score=false; "
+    'g_state={"i_l":0,"i_ll":1797276321303,"i_e":{"enable_itp_optimization":24},"i_et":1797276321303,"i_b":"PsuJ9eylcDJHOqF+t550+fEVIwVHpPbFzS17otT41kE"}'
+)
+
+TG_BOT_TOKEN = os.environ.get(
+    "TG_BOT_TOKEN",
+    "9175186220:AAGwa8q_g9wanP5lBTIIdU8j12QXopH5qv0",
+).strip()
+DEFAULT_CHAT_ID = os.environ.get(
+    "TG_CHANNEL_ID",
+    "-1005841616300",
+).strip()
 USE_MOCK = os.environ.get("USE_MOCK", "0").strip() == "1"
 
 STATE_FILE = "islamov2_category_picker_state.json"
@@ -56,7 +80,7 @@ DEFAULT_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
     ),
     "Accept": "*/*",
-    "Accept-Language": "ar-EG,ar;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Accept-Language": "ar-EG,ar;q=0.9,en-US;q=0.8,en;q=0.7,es;q=0.6,fr;q=0.5",
     "Referer": f"{BASE_URL}/ar/live/fifa",
     "X-Requested-With": "XMLHttpRequest",
     "Sec-Fetch-Dest": "empty",
@@ -172,10 +196,12 @@ def load_cookie() -> str:
     if os.path.exists(COOKIE_FILE):
         try:
             with open(COOKIE_FILE, "r", encoding="utf-8") as f:
-                return f.read().strip()
+                txt = f.read().strip()
+                if txt:
+                    return txt
         except Exception:
-            return ""
-    return ""
+            pass
+    return DEFAULT_COOKIE
 
 
 def http_get_json(url: str, headers: dict | None = None) -> Tuple[dict | None, str]:
@@ -309,8 +335,10 @@ def bucket_max_lose(odd: float) -> float:
 
 def build_mock_markets(seed: int = 42) -> Dict[str, Tuple[str, str, float]]:
     rng = random.Random(seed)
+
     def j(base: float) -> float:
         return round(max(1.05, min(25.0, base * rng.uniform(0.93, 1.07))), 2)
+
     return {
         "1x2_1": ("1x2", "فوز الفريق الأول (1)", j(2.10)),
         "1x2_x": ("1x2", "تعادل (X)", j(3.80)),
@@ -645,8 +673,6 @@ def process_updates(state: dict) -> None:
 
 
 def main() -> None:
-    if not TG_BOT_TOKEN:
-        raise RuntimeError("Set TG_BOT_TOKEN environment variable before running.")
     state = load_json(STATE_FILE, {
         "bankroll": BankrollState().to_dict(),
         "last_picks": {},
