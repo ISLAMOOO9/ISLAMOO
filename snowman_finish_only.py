@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 BASE_URL = os.environ.get("COINPLAY_BASE_URL", "https://coinplay.com").rstrip("/")
 FIFA_FEED_PATH = (
     "/service-api/LiveFeed/Get1x2_VZip"
-    "?sports=85&count=50&lng=en&gr=518&mode=4&country=8&partner=288&getEmpty=true"
+    "?sports=85&count=200&lng=en&gr=518&mode=4&country=8&partner=288&getEmpty=true"
 )
 EVENTS_PATH_TMPL = (
     "/service-api/main-live-feed/v3/gameEvents"
@@ -47,7 +47,6 @@ DEFAULT_CHAT_ID = os.environ.get(
 
 STATE_FILE = "islamov2_category_picker_state.json"
 COOKIE_FILE = "coinplay_cookie.txt"
-POLL_INTERVAL_SECONDS = 1.0
 TG_MAX_MESSAGE_LEN = 4096
 EVENTS_CACHE_TTL_SECONDS = 8.0
 
@@ -209,12 +208,7 @@ def tg_api_call(method: str, payload: dict | None = None, timeout: float = 12.0)
         data, _ = http_get_json(url, timeout=timeout)
         return data
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    req = Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    req = Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urlopen(req, timeout=timeout) as res:
             return json.loads(res.read().decode("utf-8", errors="replace"))
@@ -309,15 +303,8 @@ def has_open_odds(g: dict) -> bool:
     return False
 
 
-def is_not_started_match(g: dict) -> bool:
+def is_valid_match(g: dict) -> bool:
     if not isinstance(g, dict):
-        return False
-    sc = g.get("SC") if isinstance(g.get("SC"), dict) else {}
-    cp = sc.get("CP")
-    cps = str(sc.get("CPS") or "").strip()
-    ps = sc.get("PS") if isinstance(sc.get("PS"), list) else []
-    fs = sc.get("FS") if isinstance(sc.get("FS"), dict) else {}
-    if (isinstance(cp, int) and cp > 0) or cps or len(ps) > 0 or bool(fs):
         return False
     if is_penalty_only(g):
         return False
@@ -329,6 +316,17 @@ def get_events_game_id(g: dict) -> str:
         if g.get(k) is not None and str(g.get(k)).strip():
             return str(g.get(k)).strip()
     return str(g.get("I"))
+
+
+def _league_priority(name: str) -> Tuple[int, str]:
+    low = name.lower()
+    if "3x3" in low:
+        return (0, low)
+    if "4x4" in low:
+        return (1, low)
+    if "5x5" in low:
+        return (2, low)
+    return (3, low)
 
 
 def _market_label(it: dict, group_name: str = "") -> Tuple[str, str]:
@@ -410,17 +408,18 @@ def refresh_categories_catalog(state: dict) -> Tuple[Dict[str, List[dict]], str]
         return state.get("categories") or {}, err
 
     raw_list = data.get("Value") if isinstance(data, dict) and isinstance(data.get("Value"), list) else []
-    categories: Dict[str, List[dict]] = {}
+    raw_cats: Dict[str, List[dict]] = {}
     matches_cache: Dict[str, dict] = {}
 
     for g in raw_list:
-        if not is_not_started_match(g):
+        if not is_valid_match(g):
             continue
         gid = str(g["I"])
         league = str(g.get("L") or g.get("LE") or "FIFA").strip()
         opp1 = str(g.get("O1") or g.get("O1E") or "Team 1").strip()
         opp2 = str(g.get("O2") or g.get("O2E") or "Team 2").strip()
-        starts_in = str((g.get("SC") or {}).get("SLS") or "PRE").strip()
+        sc = g.get("SC") if isinstance(g.get("SC"), dict) else {}
+        starts_in = str(sc.get("SLS") or ("LIVE" if sc.get("CP") else "PRE")).strip()
 
         compact_e = [x for x in (g.get("E") or []) if isinstance(x, dict)]
         compact_ae = []
@@ -442,43 +441,86 @@ def refresh_categories_catalog(state: dict) -> Tuple[Dict[str, List[dict]], str]
             "E": compact_e,
             "AE": compact_ae,
         }
-        categories.setdefault(league, []).append(item)
+        raw_cats.setdefault(league, []).append(item)
         matches_cache[gid] = item
+
+    ordered_names = sorted(raw_cats.keys(), key=_league_priority)
+    categories: Dict[str, List[dict]] = {k: raw_cats[k] for k in ordered_names}
 
     state["categories"] = categories
     state["matches_cache"] = matches_cache
     return categories, ""
 
 
-def categories_keyboard(categories: Dict[str, List[dict]]) -> dict:
+def categories_keyboard(categories: Dict[str, List[dict]], page: int = 0) -> dict:
     cat_names = list(categories.keys())
+    per_page = 24
+    total_pages = max(1, (len(cat_names) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    end = min(len(cat_names), start + per_page)
+
     rows = []
-    for idx in range(0, min(len(cat_names), 16), 2):
+    for idx in range(start, end, 2):
         row = []
         for c_idx in (idx, idx + 1):
-            if c_idx < len(cat_names):
+            if c_idx < end:
                 cname = cat_names[c_idx]
                 row.append({
-                    "text": f"{cname[:22]} ({len(categories[cname])})",
-                    "callback_data": f"cat:{c_idx}",
+                    "text": f"{cname[:24]} ({len(categories[cname])})",
+                    "callback_data": f"cat:{c_idx}:0",
                 })
         rows.append(row)
+
+    nav = []
+    if page > 0:
+        nav.append({"text": "< Prev", "callback_data": f"catpage:{page - 1}"})
+    nav.append({"text": f"{page + 1}/{total_pages}", "callback_data": "noop"})
+    if page + 1 < total_pages:
+        nav.append({"text": "Next >", "callback_data": f"catpage:{page + 1}"})
+    rows.append(nav)
     rows.append([{"text": "Reload Leagues", "callback_data": "refresh_cats"}])
     return {"inline_keyboard": rows}
 
 
-def matches_keyboard(cat_idx: int, matches: List[dict]) -> dict:
+def matches_keyboard(cat_idx: int, matches: List[dict], page: int = 0) -> dict:
+    per_page = 20
+    total_pages = max(1, (len(matches) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    end = min(len(matches), start + per_page)
+
     rows = []
-    for m_idx, m in enumerate(matches[:20]):
+    for m_idx in range(start, end):
+        m = matches[m_idx]
         rows.append([{
-            "text": f"{m['match_label']}  [{m['starts_in']}]",
+            "text": f"{m['match_label']} [{m['starts_in']}]",
             "callback_data": f"pick:{cat_idx}:{m_idx}",
         }])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append({"text": "< Prev", "callback_data": f"cat:{cat_idx}:{page - 1}"})
+        nav.append({"text": f"{page + 1}/{total_pages}", "callback_data": "noop"})
+        if page + 1 < total_pages:
+            nav.append({"text": "Next >", "callback_data": f"cat:{cat_idx}:{page + 1}"})
+        rows.append(nav)
+
     rows.append([
         {"text": "< Leagues", "callback_data": "back_cats"},
-        {"text": "Refresh", "callback_data": f"cat:{cat_idx}"},
+        {"text": "Refresh", "callback_data": f"cat:{cat_idx}:{page}"},
     ])
     return {"inline_keyboard": rows}
+
+
+def build_copy_text(m_info: dict, grouped: Dict[str, List[Tuple[str, float]]]) -> str:
+    lines = [f"{m_info['match_label']} | {m_info['league']} | {m_info['starts_in']}"]
+    for grp, pairs in grouped.items():
+        clean_grp = grp.replace("```", "").strip()
+        row_txt = " | ".join(f"{lbl.replace('```', '').strip()} {odd:.2f}" for lbl, odd in pairs)
+        lines.append(f"[{clean_grp}] {row_txt}")
+    return "\n".join(lines)[:3650]
 
 
 def build_match_panel(state: dict, game_id: str, force_events: bool = False) -> Tuple[str, dict, Optional[str]]:
@@ -492,7 +534,7 @@ def build_match_panel(state: dict, game_id: str, force_events: bool = False) -> 
     if not m_info:
         return (
             "Match not found. Reload leagues.",
-            categories_keyboard(state.get("categories") or {}),
+            categories_keyboard(state.get("categories") or {}, 0),
             None,
         )
 
@@ -513,28 +555,24 @@ def build_match_panel(state: dict, game_id: str, force_events: bool = False) -> 
     first_odd = first_grp[0][1] if first_grp else 1.9
     state.setdefault("last_picks", {})[str(game_id)] = {"odd": first_odd}
 
-    copy_lines = [f"{m_info['match_label']} | {m_info['league']} | {m_info['starts_in']}"]
-    for grp, pairs in grouped.items():
-        clean_grp = grp.replace("```", "").strip()
-        row_txt = " | ".join(f"{lbl.replace('```', '').strip()} {odd:.2f}" for lbl, odd in pairs)
-        copy_lines.append(f"[{clean_grp}] {row_txt}")
+    copy_block = build_copy_text(m_info, grouped)
+    state.setdefault("copy_cache", {})[str(game_id)] = copy_block
 
-    copy_block = "\n".join(copy_lines)[:3650]
     text = (
-        f"MATCH: {m_info['match_label']}\n"
-        f"LEAGUE: {m_info['league']}  |  {m_info['starts_in']}  |  {total_markets} MKT\n"
+        f"{m_info['match_label']}  |  {m_info['league']}  |  {total_markets} MKT\n"
         f"```text\n{copy_block}\n```"
     )
     kb = {
         "inline_keyboard": [
             [
-                {"text": "Re-Fetch Odds", "callback_data": f"repick:{game_id}"},
-                {"text": "< Leagues", "callback_data": "back_cats"},
+                {"text": "Copy", "callback_data": f"copy:{game_id}"},
+                {"text": "Re-Fetch", "callback_data": f"repick:{game_id}"},
             ],
             [
                 {"text": "Win", "callback_data": f"br:win:{game_id}"},
                 {"text": "Loss", "callback_data": f"br:loss:{game_id}"},
             ],
+            [{"text": "< Leagues", "callback_data": "back_cats"}],
         ]
     }
     return text, kb, "Markdown"
@@ -547,25 +585,41 @@ def handle_callback(state: dict, cb: dict) -> None:
     chat_id = str(((msg_obj.get("chat") or {}).get("id")) or DEFAULT_CHAT_ID)
     message_id = msg_obj.get("message_id")
 
+    if data_str == "noop":
+        tg_answer_callback(cb_id, "")
+        return
+
     try:
         if data_str in ("back_cats", "refresh_cats"):
             cats, err = refresh_categories_catalog(state)
             tg_answer_callback(cb_id, "Updated")
             txt = f"FIFA LEAGUES  ({len(cats)})" + (f"  |  {err}" if err else "")
-            kb = categories_keyboard(cats)
+            kb = categories_keyboard(cats, 0)
+            if message_id and tg_edit_message(chat_id, int(message_id), txt, reply_markup=kb):
+                return
+            tg_send(txt, chat_id=chat_id, reply_markup=kb)
+
+        elif data_str.startswith("catpage:"):
+            page = int(data_str.split(":", 1)[1])
+            cats = state.get("categories") or {}
+            tg_answer_callback(cb_id, f"Page {page + 1}")
+            txt = f"FIFA LEAGUES  ({len(cats)})"
+            kb = categories_keyboard(cats, page)
             if message_id and tg_edit_message(chat_id, int(message_id), txt, reply_markup=kb):
                 return
             tg_send(txt, chat_id=chat_id, reply_markup=kb)
 
         elif data_str.startswith("cat:"):
-            cat_idx = int(data_str.split(":", 1)[1])
+            parts = data_str.split(":")
+            cat_idx = int(parts[1])
+            page = int(parts[2]) if len(parts) > 2 else 0
             cats = state.get("categories") or {}
             cat_names = list(cats.keys())
             if 0 <= cat_idx < len(cat_names):
                 cname = cat_names[cat_idx]
                 tg_answer_callback(cb_id, cname[:40])
                 txt = f"{cname}  ({len(cats[cname])})"
-                kb = matches_keyboard(cat_idx, cats[cname])
+                kb = matches_keyboard(cat_idx, cats[cname], page)
                 if message_id and tg_edit_message(chat_id, int(message_id), txt, reply_markup=kb):
                     return
                 tg_send(txt, chat_id=chat_id, reply_markup=kb)
@@ -579,11 +633,20 @@ def handle_callback(state: dict, cb: dict) -> None:
                 mlist = cats[cat_names[cat_idx]]
                 if 0 <= m_idx < len(mlist):
                     gid = str(mlist[m_idx]["game_id"])
-                    tg_answer_callback(cb_id, "Copied")
+                    tg_answer_callback(cb_id, "Ready")
                     txt_out, kb_out, pm = build_match_panel(state, gid, force_events=False)
                     if message_id and tg_edit_message(chat_id, int(message_id), txt_out, reply_markup=kb_out, parse_mode=pm):
                         return
                     tg_send(txt_out, chat_id=chat_id, reply_markup=kb_out, parse_mode=pm)
+
+        elif data_str.startswith("copy:"):
+            gid = data_str.split(":", 1)[1]
+            copy_txt = (state.get("copy_cache") or {}).get(gid)
+            if not copy_txt:
+                txt_out, kb_out, pm = build_match_panel(state, gid, force_events=False)
+                copy_txt = (state.get("copy_cache") or {}).get(gid, txt_out)
+            tg_answer_callback(cb_id, "Copied")
+            tg_send(f"```text\n{copy_txt}\n```", chat_id=chat_id, parse_mode="Markdown")
 
         elif data_str.startswith("repick:"):
             gid = data_str.split(":", 1)[1]
@@ -601,10 +664,7 @@ def handle_callback(state: dict, cb: dict) -> None:
             delta = br.settle(outcome == "win", odd=odd)
             state["bankroll"] = br.to_dict()
             tg_answer_callback(cb_id, "Saved")
-            txt = (
-                f"BALANCE: {br.units:+.2f}u  ({delta:+.2f}u)\n"
-                f"W: {br.wins}  |  L: {br.losses}"
-            )
+            txt = f"BALANCE: {br.units:+.2f}u  ({delta:+.2f}u)\nW: {br.wins}  |  L: {br.losses}"
             if message_id and tg_edit_message(chat_id, int(message_id), txt, reply_markup=MAIN_KEYBOARD):
                 return
             tg_send(txt, chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
@@ -637,7 +697,7 @@ def process_updates(state: dict) -> None:
         if txt in ("/start", "/menu", BTN_CATEGORIES, BTN_REFRESH):
             cats, err = refresh_categories_catalog(state)
             body = f"FIFA LEAGUES  ({len(cats)})" + (f"\n{err}" if err else "")
-            tg_send(body, chat_id=chat_id, reply_markup=categories_keyboard(cats))
+            tg_send(body, chat_id=chat_id, reply_markup=categories_keyboard(cats, 0))
         elif txt == BTN_BANKROLL:
             br = BankrollState.from_dict(state.get("bankroll"))
             tg_send(
@@ -651,6 +711,7 @@ def main() -> None:
     state = load_json(STATE_FILE, {
         "bankroll": BankrollState().to_dict(),
         "last_picks": {},
+        "copy_cache": {},
     })
     tg_api_call("deleteWebhook", {"drop_pending_updates": False}, timeout=6.0)
     refresh_categories_catalog(state)
@@ -662,7 +723,7 @@ def main() -> None:
             save_json(STATE_FILE, state)
         except Exception as exc:
             print(f"[{datetime.now().strftime('%H:%M:%S')}] Loop error: {exc}")
-            time.sleep(POLL_INTERVAL_SECONDS)
+            time.sleep(1.0)
 
 
 if __name__ == "__main__":
