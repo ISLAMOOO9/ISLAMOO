@@ -15,7 +15,7 @@ FIFA_FEED_URLS = [
 ]
 EVENTS_PATH_TMPL = (
     "/service-api/main-live-feed/v3/gameEvents"
-    "?cfView=3&countEvents=250&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en&ref=288"
+    "?cfView=3&countEvents=750&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en_GB&ref=288"
 )
 
 DEFAULT_COOKIE = (
@@ -79,7 +79,7 @@ DEFAULT_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
     ),
     "Accept": "*/*",
-    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Language": "en-GB,en;q=0.9",
     "Referer": f"{BASE_URL}/en/live/fifa",
     "X-Requested-With": "XMLHttpRequest",
     "Sec-Fetch-Dest": "empty",
@@ -105,7 +105,15 @@ TYPE_LABELS: Dict[int, str] = {
     14: "IT2 U",
 }
 
-# Exact Correct Score mapping for T=731 (M731) verified against Coinplay markets
+GROUP_LABELS: Dict[int, str] = {
+    1: "1X2",
+    2: "Handicap",
+    5: "Exact",
+    8: "DC",
+    17: "Total",
+    19: "Extra180",
+}
+
 M731_MAP: Dict[Optional[float], str] = {
     None: "CS 0-0",
     0.001: "CS 0-1",
@@ -132,9 +140,6 @@ M731_MAP: Dict[Optional[float], str] = {
     5.001: "CS 5-1",
     5.002: "CS 5-2",
 }
-
-# Secondary market codes are NOT hardcoded to static labels because Coinplay reuses
-# M180..M187 across different markets (e.g., Total O/U vs BTTS/Team Goals).
 
 EVENTS_CACHE: Dict[str, Tuple[float, Optional[dict]]] = {}
 EXECUTOR = ThreadPoolExecutor(max_workers=8)
@@ -192,6 +197,11 @@ def load_json(path: str, default: Any) -> Any:
 def save_json(path: str, data: Any) -> None:
     tmp = f"{path}.tmp"
     try:
+        if isinstance(data, dict) and isinstance(data.get("copy_cache"), dict):
+            cc = data["copy_cache"]
+            if len(cc) > 100:
+                keys = list(cc.keys())[-100:]
+                data["copy_cache"] = {k: cc[k] for k in keys}
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, path)
@@ -362,7 +372,7 @@ def _parse_float(val: Any) -> Optional[float]:
 def _market_label(it: dict, group_name: str = "") -> Tuple[str, str]:
     custom_name = str(it.get("N") or it.get("name") or "").strip()
     t = it.get("T") if "T" in it else it.get("type")
-    p = it.get("P") if "P" in it else it.get("parameter")
+    p = it.get("P") if "P" in it else (it.get("parameter") if "parameter" in it else it.get("param"))
     try:
         ti = int(t)
     except (TypeError, ValueError):
@@ -376,7 +386,7 @@ def _market_label(it: dict, group_name: str = "") -> Tuple[str, str]:
             cs_label = M731_MAP[None]
         else:
             cs_label = M731_MAP.get(round(pf, 3)) or M731_MAP.get(float(int(pf))) or f"M731 {pf}"
-        return ("Correct Score" if grp in ("Main", "Extra", "Events") else grp), cs_label
+        return (f"{grp} CS" if grp not in ("Main", "Extra", "Events") else "Correct Score"), cs_label
 
     if custom_name:
         param_str = f" {p}" if p not in (None, "") and str(p) not in custom_name else ""
@@ -409,12 +419,21 @@ def extract_all_markets(m_info: dict, ev_json: dict | None) -> Dict[str, List[Tu
             for it in (grp.get("ME") or []):
                 ingest_item(it, gname)
 
-    def walk_events(node: Any, group_name: str = "Events") -> None:
+    def walk_events(node: Any, prefix: str = "Events") -> None:
         if isinstance(node, list):
             for elem in node:
-                walk_events(elem, group_name)
+                walk_events(elem, prefix)
         elif isinstance(node, dict):
-            gname = str(node.get("name") or node.get("GN") or node.get("N") or group_name)
+            gid = node.get("groupId")
+            g_tag = ""
+            if gid is not None:
+                try:
+                    g_tag = GROUP_LABELS.get(int(gid), f"G{gid}")
+                except (TypeError, ValueError):
+                    g_tag = f"G{gid}"
+            raw_gname = str(node.get("name") or node.get("GN") or node.get("N") or g_tag or "")
+            gname = f"{prefix} {raw_gname}".strip() if raw_gname else prefix
+
             if ("C" in node or "cf" in node) and ("T" in node or "type" in node or "N" in node):
                 ingest_item(node, gname)
             for k in ("events", "eventGroups", "ME", "items", "markets"):
@@ -423,6 +442,13 @@ def extract_all_markets(m_info: dict, ev_json: dict | None) -> Dict[str, List[Tu
 
     if isinstance(ev_json, dict):
         walk_events(ev_json.get("eventGroups"), "Events")
+        sub_games = ev_json.get("subGamesForMainGame") or []
+        for idx, sg in enumerate(sub_games, start=1):
+            if isinstance(sg, dict):
+                period = str(sg.get("periodName") or sg.get("gameTypeName") or "").strip()
+                if not period:
+                    period = "H1" if idx == 1 else ("H2" if idx == 2 else f"Sub{idx}")
+                walk_events(sg.get("eventGroups") or sg.get("events") or [], period)
 
     return {grp: sorted(items.items()) for grp, items in grouped.items() if items}
 
