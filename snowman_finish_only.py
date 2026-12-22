@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -49,6 +50,7 @@ STATE_FILE = "islamov2_category_picker_state.json"
 COOKIE_FILE = "coinplay_cookie.txt"
 TG_MAX_MESSAGE_LEN = 4096
 EVENTS_CACHE_TTL_SECONDS = 8.0
+SHOW_RAW_CODES = False
 
 PENALTY_KEYWORDS = (
     "penalty",
@@ -103,6 +105,18 @@ TYPE_LABELS: Dict[int, str] = {
     12: "IT1 U",
     13: "IT2 O",
     14: "IT2 U",
+    182: "Even",
+    183: "Odd",
+    184: "T1 Score Y",
+    185: "T1 Score N",
+    186: "T2 Score Y",
+    187: "T2 Score N",
+    188: "H1>H2",
+    189: "H1=H2",
+    190: "H1<H2",
+    478: "GBH Y",
+    479: "GBH N",
+    5298: "Exact Goals",
 }
 
 GROUP_LABELS: Dict[int, str] = {
@@ -110,8 +124,21 @@ GROUP_LABELS: Dict[int, str] = {
     2: "Handicap",
     5: "Exact",
     8: "DC",
+    11: "HTFT",
+    14: "EvenOdd",
+    15: "IT1",
     17: "Total",
-    19: "Extra180",
+    18: "HalvesCmp",
+    19: "BTTS/Extra",
+    20: "Sub20",
+    32: "BothHalves",
+    43: "T1 Half",
+    44: "T2 Half",
+    62: "IT2",
+    136: "Correct Score",
+    8015: "First Goal",
+    9939: "Exact Goals",
+    10046: "Both Halves Win",
 }
 
 M731_MAP: Dict[Optional[float], str] = {
@@ -120,6 +147,7 @@ M731_MAP: Dict[Optional[float], str] = {
     0.002: "CS 0-2",
     0.003: "CS 0-3",
     0.004: "CS 0-4",
+    1.0: "CS 1-0",
     1.001: "CS 1-1",
     1.002: "CS 1-2",
     1.003: "CS 1-3",
@@ -369,7 +397,7 @@ def _parse_float(val: Any) -> Optional[float]:
         return None
 
 
-def _market_label(it: dict, group_name: str = "") -> Tuple[str, str]:
+def _market_label(it: dict, group_name: str = "", period_prefix: str = "") -> Tuple[str, str]:
     custom_name = str(it.get("N") or it.get("name") or "").strip()
     t = it.get("T") if "T" in it else it.get("type")
     p = it.get("P") if "P" in it else (it.get("parameter") if "parameter" in it else it.get("param"))
@@ -379,78 +407,213 @@ def _market_label(it: dict, group_name: str = "") -> Tuple[str, str]:
         ti = -1
 
     grp = group_name.strip() or "Main"
+    pfx = f"{period_prefix} " if period_prefix else ""
 
     if ti == 731:
         pf = _parse_float(p)
         if pf is None:
             cs_label = M731_MAP[None]
         else:
-            cs_label = M731_MAP.get(round(pf, 3)) or M731_MAP.get(float(int(pf))) or f"M731 {pf}"
-        return (f"{grp} CS" if grp not in ("Main", "Extra", "Events") else "Correct Score"), cs_label
+            cs_label = M731_MAP.get(round(pf, 3)) or M731_MAP.get(float(int(pf))) or f"CS M731 {pf}"
+        return (f"{period_prefix} CS".strip() if period_prefix else "FT CS"), cs_label
 
     if custom_name:
         param_str = f" {p}" if p not in (None, "") and str(p) not in custom_name else ""
-        return grp, f"{custom_name}{param_str}"
+        return grp, f"{pfx}{custom_name}{param_str}"
 
-    base = TYPE_LABELS.get(ti, f"M{t}")
+    if ti in (180, 181):
+        base = "BTTS Y" if ti == 180 else "BTTS N"
+        if period_prefix:
+            base = f"{period_prefix} {base}" if SHOW_RAW_CODES else ""
+        return grp, base
+
+    base = TYPE_LABELS.get(ti, f"M{t}" if SHOW_RAW_CODES else "")
+    if not base:
+        return grp, ""
     param_str = f" {p}" if p not in (None, "") and str(p) not in base else ""
-    return grp, f"{base}{param_str}"
+    return grp, f"{pfx}{base}{param_str}"
 
 
 def extract_all_markets(m_info: dict, ev_json: dict | None) -> Dict[str, List[Tuple[str, float]]]:
     grouped: Dict[str, Dict[str, float]] = {}
+    main_btts: Tuple[Optional[float], Optional[float]] = (None, None)
 
-    def ingest_item(it: dict, fallback_group: str = "Main") -> None:
+    def ingest_item(it: dict, fallback_group: str = "Main", period_prefix: str = "") -> None:
         if not isinstance(it, dict) or it.get("B") or it.get("blocked"):
             return
         coef = it.get("C") if "C" in it else it.get("cf")
         if not isinstance(coef, (int, float)) or float(coef) <= 1.0:
             return
         odd = float(coef)
-        grp, label = _market_label(it, fallback_group)
+        ti_raw = it.get("T") if "T" in it else it.get("type")
+        try:
+            ti = int(ti_raw)
+        except (TypeError, ValueError):
+            ti = -1
+
+        nonlocal main_btts
+        if not period_prefix and fallback_group in ("Main", "BTTS/Extra"):
+            if ti == 180:
+                main_btts = (odd, main_btts[1])
+            elif ti == 181:
+                main_btts = (main_btts[0], odd)
+
+        grp, label = _market_label(it, fallback_group, period_prefix=period_prefix)
+        if not label:
+            return
+        if ti in (180, 181) and not period_prefix:
+            ref_y, ref_n = main_btts
+            ok = (ti == 180 and (ref_y is None or abs(odd - ref_y) <= 0.08)) or (
+                ti == 181 and (ref_n is None or abs(odd - ref_n) <= 0.08)
+            )
+            if not ok and not SHOW_RAW_CODES:
+                return
         grouped.setdefault(grp, {})[label] = odd
 
     for it in (m_info.get("E") or []):
-        ingest_item(it, "Main")
+        ingest_item(it, "FT Main", "")
 
     for grp in (m_info.get("AE") or []):
         if isinstance(grp, dict):
-            gname = str(grp.get("GN") or grp.get("N") or "Extra")
+            gname = str(grp.get("GN") or grp.get("N") or "FT Extra")
             for it in (grp.get("ME") or []):
-                ingest_item(it, gname)
+                ingest_item(it, gname, "")
 
-    def walk_events(node: Any, prefix: str = "Events") -> None:
+    def walk_events(node: Any, period_prefix: str = "FT", group_name: str = "Events") -> None:
         if isinstance(node, list):
             for elem in node:
-                walk_events(elem, prefix)
+                walk_events(elem, period_prefix, group_name)
         elif isinstance(node, dict):
             gid = node.get("groupId")
             g_tag = ""
             if gid is not None:
                 try:
-                    g_tag = GROUP_LABELS.get(int(gid), f"G{gid}")
+                    g_tag = GROUP_LABELS.get(int(gid), f"G{gid}" if SHOW_RAW_CODES else "")
                 except (TypeError, ValueError):
-                    g_tag = f"G{gid}"
+                    g_tag = f"G{gid}" if SHOW_RAW_CODES else ""
             raw_gname = str(node.get("name") or node.get("GN") or node.get("N") or g_tag or "")
-            gname = f"{prefix} {raw_gname}".strip() if raw_gname else prefix
+            gname = f"{period_prefix} {raw_gname}".strip() if raw_gname else period_prefix
 
             if ("C" in node or "cf" in node) and ("T" in node or "type" in node or "N" in node):
-                ingest_item(node, gname)
+                ingest_item(node, gname, period_prefix=period_prefix)
             for k in ("events", "eventGroups", "ME", "items", "markets"):
                 if k in node:
-                    walk_events(node[k], gname)
+                    walk_events(node[k], period_prefix, gname)
 
     if isinstance(ev_json, dict):
-        walk_events(ev_json.get("eventGroups"), "Events")
+        walk_events(ev_json.get("eventGroups"), "FT", "FT Events")
         sub_games = ev_json.get("subGamesForMainGame") or []
         for idx, sg in enumerate(sub_games, start=1):
             if isinstance(sg, dict):
-                period = str(sg.get("periodName") or sg.get("gameTypeName") or "").strip()
-                if not period:
-                    period = "H1" if idx == 1 else ("H2" if idx == 2 else f"Sub{idx}")
-                walk_events(sg.get("eventGroups") or sg.get("events") or [], period)
+                period = str(sg.get("periodName") or sg.get("gameTypeName") or "").strip().upper()
+                if "1" in period or "FIRST" in period:
+                    pfx = "H1"
+                elif "2" in period or "SECOND" in period:
+                    pfx = "H2"
+                else:
+                    pfx = "H1" if idx == 1 else ("H2" if idx == 2 else f"SUB{idx}")
+                walk_events(sg.get("eventGroups") or sg.get("events") or [], pfx, f"{pfx} Markets")
 
     return {grp: sorted(items.items()) for grp, items in grouped.items() if items}
+
+
+def _norm_key(label: str) -> str:
+    return re.sub(r"\s+", " ", str(label or "").strip().lower())
+
+
+def _pick_odds(items: List[Tuple[str, float]], patterns: List[str], limit: int = 6) -> List[Tuple[str, float]]:
+    picked: List[Tuple[str, float]] = []
+    used = set()
+    for pat in patterns:
+        rx = re.compile(pat, re.IGNORECASE)
+        for lbl, odd in items:
+            if lbl in used:
+                continue
+            if rx.search(lbl):
+                picked.append((lbl, odd))
+                used.add(lbl)
+                if len(picked) >= limit:
+                    return picked
+    return picked
+
+
+def _fmt_pairs(pairs: List[Tuple[str, float]]) -> str:
+    return " | ".join(f"{lbl} {odd:.2f}" for lbl, odd in pairs)
+
+
+def _extract_period_buckets(
+    grouped: Dict[str, List[Tuple[str, float]]],
+    prefix_mode: str,
+) -> Dict[str, List[Tuple[str, float]]]:
+    merged: List[Tuple[str, float]] = []
+
+    for grp, pairs in grouped.items():
+        g_up = grp.upper()
+        is_h1 = g_up.startswith("H1") or "1ST HALF" in g_up
+        is_h2 = g_up.startswith("H2") or "2ND HALF" in g_up
+
+        if prefix_mode == "FT":
+            if is_h1 or is_h2:
+                continue
+            merged.extend(pairs)
+        elif prefix_mode == "H1":
+            if is_h1:
+                merged.extend(pairs)
+        elif prefix_mode == "H2":
+            if is_h2:
+                merged.extend(pairs)
+
+    by_norm: Dict[str, Tuple[str, float]] = {}
+    for lbl, odd in merged:
+        clean_lbl = re.sub(r"^(H1|H2|FT)\s+", "", lbl).strip()
+        if not clean_lbl or re.fullmatch(r"M\d+(\s+[\d.]+)?", clean_lbl):
+            continue
+        nk = _norm_key(clean_lbl)
+        if nk not in by_norm:
+            by_norm[nk] = (clean_lbl, odd)
+
+    all_items = list(by_norm.values())
+    buckets: Dict[str, List[Tuple[str, float]]] = {}
+
+    x12 = _pick_odds(all_items, [r"^1x2\s*1$", r"^1x2\s*x$", r"^1x2\s*2$"], 3)
+    dc = _pick_odds(all_items, [r"^dc\s*1x$", r"^dc\s*12$", r"^dc\s*x2$"], 3)
+    tot = _pick_odds(
+        all_items,
+        [r"total\s*o\s*1\.5", r"total\s*o\s*2\.5", r"total\s*o\s*3\.5", r"total\s*u\s*2\.5", r"total\s*u\s*3\.5"],
+        5,
+    )
+    btts = _pick_odds(all_items, [r"^btts\s*y$", r"^btts\s*n$", r"^gbh\s*y$", r"^gbh\s*n$"], 4)
+    hcp = _pick_odds(all_items, [r"^hcp\s*1\s*-1\.0", r"^hcp\s*1\s*-1\.5", r"^hcp\s*2\s*1\.0", r"^hcp\s*1\b", r"^hcp\s*2\b"], 4)
+    eo = _pick_odds(all_items, [r"^even$", r"^odd$"], 2)
+    cs = _pick_odds(all_items, [r"^cs\s*1-0$", r"^cs\s*2-0$", r"^cs\s*1-1$", r"^cs\s*2-1$", r"^cs\s*0-0$"], 5)
+
+    if x12:
+        buckets["1X2"] = x12
+    if dc:
+        buckets["DC"] = dc
+    if tot:
+        buckets["Total"] = tot
+    if btts:
+        buckets["BTTS"] = btts
+    if hcp:
+        buckets["HCP"] = hcp
+    if eo:
+        buckets["EO"] = eo
+    if cs:
+        buckets["CS"] = cs
+    return buckets
+
+
+def build_copy_text(m_info: dict, grouped: Dict[str, List[Tuple[str, float]]]) -> str:
+    lines = [f"{m_info['match_label']} | {m_info['league']} | {m_info['starts_in']}"]
+    for title, mode in (("FULL TIME", "FT"), ("1ST HALF", "H1"), ("2ND HALF", "H2")):
+        buckets = _extract_period_buckets(grouped, mode)
+        if not buckets:
+            continue
+        lines.append(f"--- {title} ---")
+        for b_name, pairs in buckets.items():
+            lines.append(f"[{b_name}] {_fmt_pairs(pairs)}")
+    return "\n".join(lines)[:3650]
 
 
 def fetch_events_cached(ev_id: str, headers: dict, force: bool = False) -> Tuple[dict | None, str]:
@@ -599,15 +762,6 @@ def matches_keyboard(cat_idx: int, matches: List[dict], page: int = 0) -> dict:
         {"text": "Refresh", "callback_data": f"cat:{cat_idx}:{page}"},
     ])
     return {"inline_keyboard": rows}
-
-
-def build_copy_text(m_info: dict, grouped: Dict[str, List[Tuple[str, float]]]) -> str:
-    lines = [f"{m_info['match_label']} | {m_info['league']} | {m_info['starts_in']}"]
-    for grp, pairs in grouped.items():
-        clean_grp = grp.replace("```", "").strip()
-        row_txt = " | ".join(f"{lbl.replace('```', '').strip()} {odd:.2f}" for lbl, odd in pairs)
-        lines.append(f"[{clean_grp}] {row_txt}")
-    return "\n".join(lines)[:3650]
 
 
 def build_match_panel(state: dict, game_id: str, force_events: bool = False) -> Tuple[str, dict, Optional[str], str]:
