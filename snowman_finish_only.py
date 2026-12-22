@@ -9,10 +9,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 BASE_URL = os.environ.get("COINPLAY_BASE_URL", "https://coinplay.com").rstrip("/")
-FIFA_FEED_PATH = (
-    "/service-api/LiveFeed/Get1x2_VZip"
-    "?sports=85&count=200&lng=en&gr=518&mode=4&country=8&partner=288&getEmpty=true"
-)
+FIFA_FEED_URLS = [
+    f"{BASE_URL}/service-api/LiveFeed/Get1x2_VZip?sports=85&count=300&lng=en&gr=518&mode=4&country=8&partner=288&getEmpty=true",
+    f"{BASE_URL}/service-api/LiveFeed/Get1x2_VZip?sports=85&count=300&lng=en&gr=518&mode=4&country=8&partner=288&getEmpty=true&tf=1",
+]
 EVENTS_PATH_TMPL = (
     "/service-api/main-live-feed/v3/gameEvents"
     "?cfView=3&countEvents=250&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en&ref=288"
@@ -286,29 +286,30 @@ def tg_edit_message(
 
 def is_penalty_only(g: dict) -> bool:
     blob = " ".join(
-        str(g.get(k) or "") for k in ("L", "LE", "LR", "O1", "O2", "O1E", "O2E")
+        str(g.get(k) or "") for k in ("L", "LE", "LR", "CN", "O1", "O2", "O1E", "O2E")
     ).lower()
     return any(kw in blob for kw in PENALTY_KEYWORDS)
 
 
-def has_open_odds(g: dict) -> bool:
-    for it in (g.get("E") or []):
-        if isinstance(it, dict) and not it.get("B") and isinstance(it.get("C"), (int, float)) and float(it["C"]) > 1.0:
-            return True
-    for grp in (g.get("AE") or []):
-        if isinstance(grp, dict):
-            for it in (grp.get("ME") or []):
-                if isinstance(it, dict) and not it.get("B") and isinstance(it.get("C"), (int, float)) and float(it["C"]) > 1.0:
-                    return True
-    return False
+def _league_name(g: dict) -> str:
+    for k in ("L", "LE", "LR", "CN"):
+        val = str(g.get(k) or "").strip()
+        if val:
+            return val
+    return "FIFA"
 
 
-def is_valid_match(g: dict) -> bool:
-    if not isinstance(g, dict):
-        return False
-    if is_penalty_only(g):
-        return False
-    return has_open_odds(g)
+def _league_priority(name: str) -> Tuple[int, str]:
+    low = name.lower()
+    if "5x5" in low or "rush" in low:
+        return (0, low)
+    if "4x4" in low:
+        return (1, low)
+    if "3x3" in low:
+        return (2, low)
+    if "simulation" in low:
+        return (3, low)
+    return (4, low)
 
 
 def get_events_game_id(g: dict) -> str:
@@ -316,17 +317,6 @@ def get_events_game_id(g: dict) -> str:
         if g.get(k) is not None and str(g.get(k)).strip():
             return str(g.get(k)).strip()
     return str(g.get("I"))
-
-
-def _league_priority(name: str) -> Tuple[int, str]:
-    low = name.lower()
-    if "3x3" in low:
-        return (0, low)
-    if "4x4" in low:
-        return (1, low)
-    if "5x5" in low:
-        return (2, low)
-    return (3, low)
 
 
 def _market_label(it: dict, group_name: str = "") -> Tuple[str, str]:
@@ -403,19 +393,36 @@ def refresh_categories_catalog(state: dict) -> Tuple[Dict[str, List[dict]], str]
     if cookie:
         headers["Cookie"] = cookie
 
-    data, err = http_get_json(f"{BASE_URL}{FIFA_FEED_PATH}", headers=headers, timeout=6.0)
-    if err:
-        return state.get("categories") or {}, err
+    raw_list: List[dict] = []
+    seen_ids = set()
+    last_err = ""
 
-    raw_list = data.get("Value") if isinstance(data, dict) and isinstance(data.get("Value"), list) else []
+    for url in FIFA_FEED_URLS:
+        data, err = http_get_json(url, headers=headers, timeout=6.0)
+        if err:
+            last_err = err
+            continue
+        items = data.get("Value") if isinstance(data, dict) and isinstance(data.get("Value"), list) else []
+        for g in items:
+            if not isinstance(g, dict):
+                continue
+            gid = str(g.get("I") or "")
+            if not gid or gid in seen_ids:
+                continue
+            seen_ids.add(gid)
+            raw_list.append(g)
+
+    if not raw_list and last_err:
+        return state.get("categories") or {}, last_err
+
     raw_cats: Dict[str, List[dict]] = {}
     matches_cache: Dict[str, dict] = {}
 
     for g in raw_list:
-        if not is_valid_match(g):
+        if is_penalty_only(g):
             continue
         gid = str(g["I"])
-        league = str(g.get("L") or g.get("LE") or "FIFA").strip()
+        league = _league_name(g)
         opp1 = str(g.get("O1") or g.get("O1E") or "Team 1").strip()
         opp2 = str(g.get("O2") or g.get("O2E") or "Team 2").strip()
         sc = g.get("SC") if isinstance(g.get("SC"), dict) else {}
