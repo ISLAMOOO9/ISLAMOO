@@ -105,6 +105,37 @@ TYPE_LABELS: Dict[int, str] = {
     14: "IT2 U",
 }
 
+# Exact Correct Score mapping for T=731 (M731) verified against Coinplay markets
+M731_MAP: Dict[Optional[float], str] = {
+    None: "CS 0-0",
+    0.001: "CS 0-1",
+    0.002: "CS 0-2",
+    0.003: "CS 0-3",
+    0.004: "CS 0-4",
+    1.001: "CS 1-1",
+    1.002: "CS 1-2",
+    1.003: "CS 1-3",
+    1.004: "CS 1-4",
+    2.0: "CS 2-0",
+    2.001: "CS 2-1",
+    2.002: "CS 2-2",
+    2.003: "CS 2-3",
+    2.004: "CS 2-4",
+    3.0: "CS 3-0",
+    3.001: "CS 3-1",
+    3.002: "CS 3-2",
+    3.003: "CS 3-3",
+    4.0: "CS 4-0",
+    4.001: "CS 4-1",
+    4.002: "CS 4-2",
+    5.0: "CS 5-0",
+    5.001: "CS 5-1",
+    5.002: "CS 5-2",
+}
+
+# Secondary market codes are NOT hardcoded to static labels because Coinplay reuses
+# M180..M187 across different markets (e.g., Total O/U vs BTTS/Team Goals).
+
 EVENTS_CACHE: Dict[str, Tuple[float, Optional[dict]]] = {}
 EXECUTOR = ThreadPoolExecutor(max_workers=8)
 
@@ -319,6 +350,15 @@ def get_events_game_id(g: dict) -> str:
     return str(g.get("I"))
 
 
+def _parse_float(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def _market_label(it: dict, group_name: str = "") -> Tuple[str, str]:
     custom_name = str(it.get("N") or it.get("name") or "").strip()
     t = it.get("T") if "T" in it else it.get("type")
@@ -327,9 +367,23 @@ def _market_label(it: dict, group_name: str = "") -> Tuple[str, str]:
         ti = int(t)
     except (TypeError, ValueError):
         ti = -1
-    base = custom_name or TYPE_LABELS.get(ti, f"M{t}")
-    param_str = f" {p}" if p not in (None, "") and str(p) not in base else ""
+
     grp = group_name.strip() or "Main"
+
+    if ti == 731:
+        pf = _parse_float(p)
+        if pf is None:
+            cs_label = M731_MAP[None]
+        else:
+            cs_label = M731_MAP.get(round(pf, 3)) or M731_MAP.get(float(int(pf))) or f"M731 {pf}"
+        return ("Correct Score" if grp in ("Main", "Extra", "Events") else grp), cs_label
+
+    if custom_name:
+        param_str = f" {p}" if p not in (None, "") and str(p) not in custom_name else ""
+        return grp, f"{custom_name}{param_str}"
+
+    base = TYPE_LABELS.get(ti, f"M{t}")
+    param_str = f" {p}" if p not in (None, "") and str(p) not in base else ""
     return grp, f"{base}{param_str}"
 
 
@@ -530,7 +584,7 @@ def build_copy_text(m_info: dict, grouped: Dict[str, List[Tuple[str, float]]]) -
     return "\n".join(lines)[:3650]
 
 
-def build_match_panel(state: dict, game_id: str, force_events: bool = False) -> Tuple[str, dict, Optional[str]]:
+def build_match_panel(state: dict, game_id: str, force_events: bool = False) -> Tuple[str, dict, Optional[str], str]:
     headers = dict(DEFAULT_HEADERS)
     cookie = load_cookie()
     if cookie:
@@ -543,6 +597,7 @@ def build_match_panel(state: dict, game_id: str, force_events: bool = False) -> 
             "Match not found. Reload leagues.",
             categories_keyboard(state.get("categories") or {}, 0),
             None,
+            "",
         )
 
     ev_id = str(m_info.get("events_id") or game_id)
@@ -556,6 +611,7 @@ def build_match_panel(state: dict, game_id: str, force_events: bool = False) -> 
             f"{m_info['match_label']} | {m_info['league']}\nNo open odds{err_note}.",
             {"inline_keyboard": [[{"text": "< Leagues", "callback_data": "back_cats"}]]},
             None,
+            "",
         )
 
     first_grp = next(iter(grouped.values()))
@@ -582,7 +638,7 @@ def build_match_panel(state: dict, game_id: str, force_events: bool = False) -> 
             [{"text": "< Leagues", "callback_data": "back_cats"}],
         ]
     }
-    return text, kb, "Markdown"
+    return text, kb, "Markdown", copy_block
 
 
 def handle_callback(state: dict, cb: dict) -> None:
@@ -640,9 +696,11 @@ def handle_callback(state: dict, cb: dict) -> None:
                 mlist = cats[cat_names[cat_idx]]
                 if 0 <= m_idx < len(mlist):
                     gid = str(mlist[m_idx]["game_id"])
-                    tg_answer_callback(cb_id, "Ready")
-                    txt_out, kb_out, pm = build_match_panel(state, gid, force_events=False)
+                    tg_answer_callback(cb_id, "Copied")
+                    txt_out, kb_out, pm, copy_block = build_match_panel(state, gid, force_events=False)
                     if message_id and tg_edit_message(chat_id, int(message_id), txt_out, reply_markup=kb_out, parse_mode=pm):
+                        if copy_block:
+                            tg_send(f"```text\n{copy_block}\n```", chat_id=chat_id, parse_mode="Markdown")
                         return
                     tg_send(txt_out, chat_id=chat_id, reply_markup=kb_out, parse_mode=pm)
 
@@ -650,15 +708,15 @@ def handle_callback(state: dict, cb: dict) -> None:
             gid = data_str.split(":", 1)[1]
             copy_txt = (state.get("copy_cache") or {}).get(gid)
             if not copy_txt:
-                txt_out, kb_out, pm = build_match_panel(state, gid, force_events=False)
-                copy_txt = (state.get("copy_cache") or {}).get(gid, txt_out)
+                _, _, _, copy_txt = build_match_panel(state, gid, force_events=False)
             tg_answer_callback(cb_id, "Copied")
-            tg_send(f"```text\n{copy_txt}\n```", chat_id=chat_id, parse_mode="Markdown")
+            if copy_txt:
+                tg_send(f"```text\n{copy_txt}\n```", chat_id=chat_id, parse_mode="Markdown")
 
         elif data_str.startswith("repick:"):
             gid = data_str.split(":", 1)[1]
             tg_answer_callback(cb_id, "Synced")
-            txt_out, kb_out, pm = build_match_panel(state, gid, force_events=True)
+            txt_out, kb_out, pm, _ = build_match_panel(state, gid, force_events=True)
             if message_id and tg_edit_message(chat_id, int(message_id), txt_out, reply_markup=kb_out, parse_mode=pm):
                 return
             tg_send(txt_out, chat_id=chat_id, reply_markup=kb_out, parse_mode=pm)
