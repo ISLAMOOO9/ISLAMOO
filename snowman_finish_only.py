@@ -30,7 +30,7 @@ TG_BOT_TOKEN = os.environ.get(
 ).strip()
 CHANNEL_ID = os.environ.get(
     "TG_CHANNEL_ID",
-    "-1005841616300",
+    "-1004365736935",
 ).strip()
 
 EMBEDDED_COOKIE = (
