@@ -2,78 +2,57 @@ import json
 import os
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-BASE_URL = os.environ.get("COINPLAY_BASE_URL", "https://coinplay.com").rstrip("/")
-FIFA_FEED_URLS = [
-    f"{BASE_URL}/service-api/LiveFeed/Get1x2_VZip?sports=85&count=300&lng=en&gr=518&mode=4&country=8&partner=288&getEmpty=true",
-    f"{BASE_URL}/service-api/LiveFeed/Get1x2_VZip?sports=85&count=300&lng=en&gr=518&mode=4&country=8&partner=288&getEmpty=true&tf=1",
-]
+BASE_URL = "https://coinplay.com"
+CHAMP_ID = "1939256"
+FEED_PATH = (
+    f"/service-api/LiveFeed/Get1x2_VZip"
+    f"?sports=85&champs={CHAMP_ID}&count=50&lng=en_GB&gr=518&mode=4&country=8&partner=288&getEmpty=true"
+)
 EVENTS_PATH_TMPL = (
     "/service-api/main-live-feed/v3/gameEvents"
-    "?cfView=3&countEvents=750&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en_GB&ref=288"
+    "?cfView=3&countEvents=250&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en_GB&ref=288"
 )
-
-DEFAULT_COOKIE = (
-    "typeBetNames=full; coefview=0; _ga=GA1.1.900544651.1795307418; "
-    "_ym_uid=1795307421848430833; _ym_d=1795307421; _gcl_au=1.1.1761369671.1795307421; "
-    "__user_id=uid-3588082060.5633251995; uplifto_vid=bc4e979f-5c2c-4154-848f-c8bc6d0cde04; "
-    "_cs_c=0; _fbp=fb.1.1795307428998.526040968895882046.AQYAAQMC; "
-    "che_g=9d93f746-63b5-e11c-dafd-173635432a3f; sh.session.id=c374ca03-1c79-4971-94e8-2583df8e67f9; "
-    "cur=USDT; afterRegistration=10; fatman_uuid=f1f6e6b2-fa52-4067-8cb9-7ca642994ccb; "
-    "right_side=right; uhash=ba2da71fcc9dc87ec4898eab0c703e44; firstAuthRedirect=1; "
-    "application_locale=en; platform_type=desktop; v3fr=1; "
-    "_cs_id=d9c2f990-54c5-a890-fee1-f724c5273759.1795307429.20.1797194746.1797194327.1.1829471429918.1.x; "
-    "_ga_4ZQBC78SDY=GS2.1.s1797194319$o23$g1$t1797194948$j60$l0$h0; "
-    "_ga_N1MP920VBJ=GS2.1.s1797194320$o22$g1$t1797194948$j60$l0$h0; "
-    "visit=1-b9b2bdf6898d8b41cc9764735d22a566; SESSION=5176707fb5dd10644462bd2394a5f052; "
-    "completed_user_settings=true; tzo=0; ggru=188; lng=en; flaglng=en; "
-    "leftMenuClosedGroupsId=%5B%5D; new_view_score=false; "
-    'g_state={"i_l":0,"i_ll":1797276321303,"i_e":{"enable_itp_optimization":24},"i_et":1797276321303,"i_b":"PsuJ9eylcDJHOqF+t550+fEVIwVHpPbFzS17otT41kE"}'
-)
+STATE_FILE = "fifa18_penalty_state.json"
+COOKIE_FILE = "coinplay_cookie.txt"
+POLL_INTERVAL_SECONDS = 5
+MISSING_CYCLES_TO_FINISH = 2
+MAX_REGISTRY_ENTRIES = 400
+TG_MAX_MESSAGE_LEN = 4096
 
 TG_BOT_TOKEN = os.environ.get(
     "TG_BOT_TOKEN",
-    "9175186220:AAGwa8q_g9wanP5lBTIIdU8j12QXopH5qv0",
+    "9049376413:AAFJiuMw8iZd0VHemz7-N7o88Kz4YPnsB3c",
 ).strip()
-DEFAULT_CHAT_ID = os.environ.get(
+CHANNEL_ID = os.environ.get(
     "TG_CHANNEL_ID",
-    "-1005841616300",
+    "-1004365736935",
 ).strip()
 
-STATE_FILE = "islamov2_category_picker_state.json"
-COOKIE_FILE = "coinplay_cookie.txt"
-TG_MAX_MESSAGE_LEN = 4096
-EVENTS_CACHE_TTL_SECONDS = 8.0
-SHOW_RAW_CODES = False
-
-PENALTY_KEYWORDS = (
-    "penalty",
-    "penalties",
-    "shootout",
-    "ركلات",
-    "جزاء",
-    "بينالتي",
-    "ترجيح",
+EMBEDDED_COOKIE = (
+    "typeBetNames=full; coefview=0; "
+    "_ga=GA1.1.900544651.1795307418; _ym_uid=1795307421848430833; "
+    "_ym_d=1795307421; _gcl_au=1.1.1761369671.1795307421; "
+    "__user_id=uid-3588082060.5633251995; uplifto_vid=bc4e979f-5c2c-4154-848f-c8bc6d0cde04; "
+    "_cs_c=0; _fbp=fb.1.1795307428998.526040968895882046.AQYAAQMC; "
+    "che_g=9d93f746-63b5-e11c-dafd-173635432a3f; "
+    "sh.session.id=c374ca03-1c79-4971-94e8-2583df8e67f9; "
+    "cur=USDT; afterRegistration=10; "
+    "fatman_uuid=f1f6e6b2-fa52-4067-8cb9-7ca642994ccb; "
+    "right_side=right; uhash=ba2da71fcc9dc87ec4898eab0c703e44; "
+    "firstAuthRedirect=1; application_locale=ar; fast_coupon=true; "
+    "platform_type=desktop; v3fr=1; _ym_isad=2; mdd=0; "
+    "visit=1-d6693b99b755813abe8654508717adce; "
+    "SESSION=0e18b7d011f6921be0a2a4bb40b3d944; "
+    "completed_user_settings=true; tzo=0; leftMenuClosedGroupsId=%5B%5D; "
+    "hdt=7k6aAdWGtGphyc2v37urhv%2B%2F0oOA9uZQwi0s3UIunGj0zVSh48fPSF0fIZ%2FrKJZ%2BP4%2FQ6%2BV9%2BQQZzA0Oi5pe%2B0BPi5rpbeRP0u12Z6l0otASA4e3DaloG2hMvYO8DGjBjVYU4ukUyKNvK2ccgnR3S9m613I%2FGX2vQeR2dSNh4Y45hMDnYfS9Y%2F6nwFRnaaTr1Ndm56q0E8SP1BsUNUq6L7UURdt2U8QU4kSYLxWLKW6mpTVs19BvShWXd6tzHB50iwAomwIyJdggb0YtBfhxcnSGK6L1%2Bq85bRXgNsE%2Bevb%2F8arrTmlHpJ8lL1c78nKjpgFrywTgOraBs%2FjabL8LTrfNraA%3D; "
+    "new_view_score=false; PAY_SESSION=2352b13eeb2a304650f80e674aa59ee6; "
+    "lng=en; flaglng=en; _glhf=1797146937"
 )
-
-BTN_CATEGORIES = "Leagues"
-BTN_REFRESH = "Refresh"
-BTN_BANKROLL = "Balance"
-
-MAIN_KEYBOARD = {
-    "keyboard": [
-        [{"text": BTN_CATEGORIES}, {"text": BTN_REFRESH}],
-        [{"text": BTN_BANKROLL}],
-    ],
-    "resize_keyboard": True,
-    "is_persistent": True,
-}
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -81,305 +60,188 @@ DEFAULT_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
     ),
     "Accept": "*/*",
-    "Accept-Language": "en-GB,en;q=0.9",
-    "Referer": f"{BASE_URL}/en/live/fifa",
+    "Accept-Language": "ar-EG,ar;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": f"https://coinplay.com/live/fifa/{CHAMP_ID}-fifa18-penalty/",
     "X-Requested-With": "XMLHttpRequest",
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "same-origin",
-    "Connection": "keep-alive",
+    "Connection": "close",
 }
 
-TYPE_LABELS: Dict[int, str] = {
-    1: "1X2 1",
-    2: "1X2 X",
-    3: "1X2 2",
-    4: "DC 1X",
-    5: "DC 12",
-    6: "DC X2",
-    7: "HCP 1",
-    8: "HCP 2",
-    9: "Total O",
-    10: "Total U",
-    11: "IT1 O",
-    12: "IT1 U",
-    13: "IT2 O",
-    14: "IT2 U",
-    182: "Even",
-    183: "Odd",
-    184: "T1 Score Y",
-    185: "T1 Score N",
-    186: "T2 Score Y",
-    187: "T2 Score N",
-    188: "H1>H2",
-    189: "H1=H2",
-    190: "H1<H2",
-    478: "GBH Y",
-    479: "GBH N",
-    5298: "Exact Goals",
+_REQUESTS_SESSION = None
+_RUNTIME_STATS = {
+    "tg_sent": 0,
+    "tg_failed": 0,
+    "closed_by_missing": 0,
+    "consecutive_feed_failures": 0,
 }
 
-GROUP_LABELS: Dict[int, str] = {
-    1: "1X2",
-    2: "Handicap",
-    5: "Exact",
-    8: "DC",
-    11: "HTFT",
-    14: "EvenOdd",
-    15: "IT1",
-    17: "Total",
-    18: "HalvesCmp",
-    19: "BTTS/Extra",
-    20: "Sub20",
-    32: "BothHalves",
-    43: "T1 Half",
-    44: "T2 Half",
-    62: "IT2",
-    136: "Correct Score",
-    8015: "First Goal",
-    9939: "Exact Goals",
-    10046: "Both Halves Win",
-}
-
-M731_MAP: Dict[Optional[float], str] = {
-    None: "CS 0-0",
-    0.001: "CS 0-1",
-    0.002: "CS 0-2",
-    0.003: "CS 0-3",
-    0.004: "CS 0-4",
-    1.0: "CS 1-0",
-    1.001: "CS 1-1",
-    1.002: "CS 1-2",
-    1.003: "CS 1-3",
-    1.004: "CS 1-4",
-    2.0: "CS 2-0",
-    2.001: "CS 2-1",
-    2.002: "CS 2-2",
-    2.003: "CS 2-3",
-    2.004: "CS 2-4",
-    3.0: "CS 3-0",
-    3.001: "CS 3-1",
-    3.002: "CS 3-2",
-    3.003: "CS 3-3",
-    4.0: "CS 4-0",
-    4.001: "CS 4-1",
-    4.002: "CS 4-2",
-    5.0: "CS 5-0",
-    5.001: "CS 5-1",
-    5.002: "CS 5-2",
-}
-
-EVENTS_CACHE: Dict[str, Tuple[float, Optional[dict]]] = {}
-EXECUTOR = ThreadPoolExecutor(max_workers=8)
-
-
-@dataclass
-class BankrollState:
-    units: float = 0.0
-    wins: int = 0
-    losses: int = 0
-    stake_per_match: float = 1.0
-
-    def settle(self, won: bool, odd: Optional[float] = None) -> float:
-        stake = self.stake_per_match
-        if won:
-            eff_odd = odd if (odd is not None and odd > 1.0) else 1.9
-            delta = stake * (eff_odd - 1.0)
-            self.units += delta
-            self.wins += 1
-            return delta
-        delta = -stake
-        self.units += delta
-        self.losses += 1
-        return delta
-
-    def to_dict(self) -> dict:
-        return {
-            "units": round(self.units, 4),
-            "wins": self.wins,
-            "losses": self.losses,
-            "stake_per_match": self.stake_per_match,
-        }
-
-    @classmethod
-    def from_dict(cls, d: dict | None) -> "BankrollState":
-        d = d or {}
-        return cls(
-            units=float(d.get("units", 0.0)),
-            wins=int(d.get("wins", 0)),
-            losses=int(d.get("losses", 0)),
-            stake_per_match=float(d.get("stake_per_match", 1.0)),
-        )
-
-
-def load_json(path: str, default: Any) -> Any:
-    if not os.path.exists(path):
-        return default
+def get_requests_session():
+    global _REQUESTS_SESSION
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        import requests  # type: ignore
+        from requests.adapters import HTTPAdapter  # type: ignore
+        from urllib3.util.retry import Retry  # type: ignore
+
+        if _REQUESTS_SESSION is None:
+            sess = requests.Session()
+            retry = Retry(
+                total=3,
+                backoff_factor=0.5,
+                status_forcelist=[429, 500, 502, 503, 504],
+                allowed_methods=["GET", "POST"],
+                raise_on_status=False,
+            )
+            adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _REQUESTS_SESSION = sess
+        return _REQUESTS_SESSION
     except Exception:
-        return default
-
-
-def save_json(path: str, data: Any) -> None:
-    tmp = f"{path}.tmp"
-    try:
-        if isinstance(data, dict) and isinstance(data.get("copy_cache"), dict):
-            cc = data["copy_cache"]
-            if len(cc) > 100:
-                keys = list(cc.keys())[-100:]
-                data["copy_cache"] = {k: cc[k] for k in keys}
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except Exception:
-            pass
-
+        return None
 
 def load_cookie() -> str:
     env_cookie = os.environ.get("COINPLAY_COOKIE", "").strip()
     if env_cookie:
         return env_cookie
     if os.path.exists(COOKIE_FILE):
-        try:
-            with open(COOKIE_FILE, "r", encoding="utf-8") as f:
-                txt = f.read().strip()
-                if txt:
-                    return txt
-        except Exception:
-            pass
-    return DEFAULT_COOKIE
+        with open(COOKIE_FILE, "r", encoding="utf-8") as f:
+            txt = f.read().strip()
+            if txt:
+                return txt
+    return EMBEDDED_COOKIE
 
-
-def http_get_json(url: str, headers: dict | None = None, timeout: float = 6.0) -> Tuple[dict | None, str]:
-    req = Request(url, headers=dict(headers or {}), method="GET")
+def http_get_json(url: str, headers: dict | None = None) -> dict | None:
+    hdrs = dict(headers or {})
+    sess = get_requests_session()
+    if sess is not None:
+        for attempt in range(2):
+            try:
+                resp = sess.get(url, headers=hdrs, timeout=15)
+                if resp.status_code != 200:
+                    return None
+                return resp.json()
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
+                return None
+    req = Request(url, headers=hdrs, method="GET")
     try:
-        with urlopen(req, timeout=timeout) as res:
-            return json.loads(res.read().decode("utf-8", errors="replace")), ""
-    except HTTPError as e:
-        return None, f"HTTP {e.code}"
-    except URLError as e:
-        return None, f"NET {e.reason}"
-    except Exception as e:
-        return None, str(e)
-
-
-def tg_api_call(method: str, payload: dict | None = None, timeout: float = 12.0) -> dict | None:
-    if not TG_BOT_TOKEN:
-        return None
-    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/{method}"
-    if payload is None:
-        data, _ = http_get_json(url, timeout=timeout)
-        return data
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    req = Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urlopen(req, timeout=timeout) as res:
+        with urlopen(req, timeout=15) as res:
             return json.loads(res.read().decode("utf-8", errors="replace"))
-    except Exception:
+    except (HTTPError, URLError, json.JSONDecodeError, Exception):
         return None
 
-
-def tg_answer_callback(callback_query_id: str, text: str = "") -> None:
-    if not callback_query_id:
-        return
-    EXECUTOR.submit(
-        tg_api_call,
-        "answerCallbackQuery",
-        {"callback_query_id": callback_query_id, "text": text[:180], "show_alert": False},
-        4.0,
+def http_post_json(url: str, payload: dict) -> dict | None:
+    sess = get_requests_session()
+    if sess is not None:
+        for attempt in range(2):
+            try:
+                resp = sess.post(url, json=payload, headers={"Connection": "close"}, timeout=15)
+                if resp.status_code != 200:
+                    return None
+                return resp.json()
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
+                return None
+    body = json.dumps(payload).encode("utf-8")
+    req = Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "Connection": "close"},
+        method="POST",
     )
+    try:
+        with urlopen(req, timeout=15) as res:
+            return json.loads(res.read().decode("utf-8", errors="replace"))
+    except (HTTPError, URLError, json.JSONDecodeError, Exception):
+        return None
 
+def _split_telegram_message(text: str, limit: int = TG_MAX_MESSAGE_LEN) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    cur_lines: list[str] = []
+    cur_len = 0
+    for line in text.splitlines(keepends=True):
+        if len(line) > limit:
+            if cur_lines:
+                chunks.append("".join(cur_lines).rstrip())
+                cur_lines = []
+                cur_len = 0
+            for start in range(0, len(line), limit):
+                chunks.append(line[start : start + limit])
+            continue
+        if cur_len + len(line) > limit and cur_lines:
+            chunks.append("".join(cur_lines).rstrip())
+            cur_lines = [line]
+            cur_len = len(line)
+        else:
+            cur_lines.append(line)
+            cur_len += len(line)
+    if cur_lines:
+        chunks.append("".join(cur_lines).rstrip())
+    return [c for c in chunks if c]
 
-def tg_send(
-    text: str,
-    chat_id: str | None = None,
-    reply_markup: dict | None = None,
-    parse_mode: str | None = None,
-) -> None:
-    target = str(chat_id or DEFAULT_CHAT_ID).strip()
-    if not target:
+def tg_send_message(text: str) -> None:
+    if not TG_BOT_TOKEN or not CHANNEL_ID:
         return
-    payload: dict = {
-        "chat_id": target,
-        "text": text[:TG_MAX_MESSAGE_LEN],
-        "disable_web_page_preview": True,
-    }
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
-    if reply_markup is not None:
-        payload["reply_markup"] = reply_markup
-    res = tg_api_call("sendMessage", payload, timeout=8.0)
-    if res and res.get("ok"):
-        return
-    if parse_mode:
-        fallback = dict(payload)
-        fallback.pop("parse_mode", None)
-        fallback["text"] = text.replace("```", "")[:TG_MAX_MESSAGE_LEN]
-        tg_api_call("sendMessage", fallback, timeout=8.0)
+    parts = _split_telegram_message(text)
+    for part in parts:
+        res = http_post_json(
+            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+            {
+                "chat_id": str(CHANNEL_ID),
+                "text": part,
+                "disable_web_page_preview": True,
+            },
+        )
+        if res and res.get("ok"):
+            _RUNTIME_STATS["tg_sent"] += 1
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Sent to Telegram")
+        else:
+            _RUNTIME_STATS["tg_failed"] += 1
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Telegram send failed: {res}")
 
+def _to_int_safe(val) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    s = str(val).strip()
+    if s.isdigit():
+        return int(s)
+    return None
 
-def tg_edit_message(
-    chat_id: str,
-    message_id: int,
-    text: str,
-    reply_markup: dict | None = None,
-    parse_mode: str | None = None,
-) -> bool:
-    payload: dict = {
-        "chat_id": chat_id,
-        "message_id": message_id,
-        "text": text[:TG_MAX_MESSAGE_LEN],
-        "disable_web_page_preview": True,
-    }
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
-    if reply_markup is not None:
-        payload["reply_markup"] = reply_markup
-    res = tg_api_call("editMessageText", payload, timeout=8.0)
-    if res and res.get("ok"):
-        return True
-    if parse_mode:
-        fallback = dict(payload)
-        fallback.pop("parse_mode", None)
-        fallback["text"] = text.replace("```", "")[:TG_MAX_MESSAGE_LEN]
-        res2 = tg_api_call("editMessageText", fallback, timeout=8.0)
-        return bool(res2 and res2.get("ok"))
-    return False
+def _slugify(txt: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", (txt or "").strip().lower()).strip("-")
+    return s or "match"
 
+def _normalize_label(lbl: str) -> str:
+    return re.sub(r"\s+", " ", (lbl or "").strip()).lower()
 
-def is_penalty_only(g: dict) -> bool:
-    blob = " ".join(
-        str(g.get(k) or "") for k in ("L", "LE", "LR", "CN", "O1", "O2", "O1E", "O2E")
-    ).lower()
-    return any(kw in blob for kw in PENALTY_KEYWORDS)
+def extract_match_timestamp(g: dict, fallback: int | None = None) -> int:
+    for field in ("S", "U"):
+        ts_val = g.get(field)
+        if isinstance(ts_val, (int, float)) and ts_val > 0:
+            return int(ts_val)
+    return int(fallback) if fallback is not None else int(time.time())
 
-
-def _league_name(g: dict) -> str:
-    for k in ("L", "LE", "LR", "CN"):
-        val = str(g.get(k) or "").strip()
-        if val:
-            return val
-    return "FIFA"
-
-
-def _league_priority(name: str) -> Tuple[int, str]:
-    low = name.lower()
-    if "5x5" in low or "rush" in low:
-        return (0, low)
-    if "4x4" in low:
-        return (1, low)
-    if "3x3" in low:
-        return (2, low)
-    if "simulation" in low:
-        return (3, low)
-    return (4, low)
-
+def _extract_after5_from_ps(ps_val: Any) -> tuple[int | None, int | None]:
+    if not isinstance(ps_val, list) or not ps_val:
+        return None, None
+    target = ps_val[4] if len(ps_val) >= 5 else ps_val[-1]
+    if isinstance(target, dict):
+        p1 = _to_int_safe(target.get("S1"))
+        p2 = _to_int_safe(target.get("S2"))
+        if p1 is not None and p2 is not None:
+            return p1, p2
+    elif isinstance(target, str):
+        m = re.match(r"^\s*(\d+)\s*[-:]\s*(\d+)\s*$", target.strip())
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return None, None
 
 def get_events_game_id(g: dict) -> str:
     for k in ("CI", "constId", "MG", "mainGameId", "I"):
@@ -387,589 +249,604 @@ def get_events_game_id(g: dict) -> str:
             return str(g.get(k)).strip()
     return str(g.get("I"))
 
+def build_game_referer(g: dict, ev_id: str) -> str:
+    opp1 = str(g.get("O1E") or g.get("O1") or "").strip()
+    opp2 = str(g.get("O2E") or g.get("O2") or "").strip()
+    slug = _slugify(f"{opp1}-{opp2}") if (opp1 or opp2) else ""
+    if slug:
+        return f"https://coinplay.com/live/fifa/{CHAMP_ID}-fifa18-penalty/{ev_id}-{slug}"
+    return f"https://coinplay.com/live/fifa/{CHAMP_ID}-fifa18-penalty/"
 
-def _parse_float(val: Any) -> Optional[float]:
-    if val is None or val == "":
-        return None
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return None
+def fetch_game_events(ev_id: str, base_headers: dict, referer: str | None = None) -> dict | None:
+    hdrs = dict(base_headers)
+    if referer:
+        hdrs["Referer"] = referer
+    return http_get_json(f"{BASE_URL}{EVENTS_PATH_TMPL.format(game_id=ev_id)}", headers=hdrs)
 
+def is_prematch_feed(g: dict) -> bool:
+    sc = g.get("SC") if isinstance(g.get("SC"), dict) else {}
+    ps = sc.get("PS") if isinstance(sc.get("PS"), list) else []
+    fs = sc.get("FS") if isinstance(sc.get("FS"), dict) else {}
+    info_txt = str(sc.get("I") or "")
+    sls_txt = str(sc.get("SLS") or "")
+    has_score = (_to_int_safe(fs.get("S1")) is not None and _to_int_safe(fs.get("S2")) is not None) or len(ps) > 0
+    if not has_score and ("قبل" in info_txt or "يبدأ بعد" in sls_txt or "pre-match" in info_txt.lower()):
+        return True
+    return not has_score and int(sc.get("CP") or 0) == 0
 
-def _market_label(it: dict, group_name: str = "", period_prefix: str = "") -> Tuple[str, str]:
-    custom_name = str(it.get("N") or it.get("name") or "").strip()
-    t = it.get("T") if "T" in it else it.get("type")
-    p = it.get("P") if "P" in it else (it.get("parameter") if "parameter" in it else it.get("param"))
-    try:
-        ti = int(t)
-    except (TypeError, ValueError):
-        ti = -1
+def is_prematch_events(ev_json: dict | None) -> bool:
+    if not isinstance(ev_json, dict):
+        return False
+    if ev_json.get("isFinished") is True:
+        return False
+    if ev_json.get("nonStarted") is True:
+        return True
+    sc = ev_json.get("scores") if isinstance(ev_json.get("scores"), dict) else {}
+    info = str(sc.get("info") or "").lower()
+    sls = str(sc.get("statusLineStr") or "").lower()
+    return "pre-match" in info or "starting in" in sls or "قبل" in info or "يبدأ بعد" in sls
 
-    grp = group_name.strip() or "Main"
-    pfx = f"{period_prefix} " if period_prefix else ""
+def parse_exact_score_from_item(item: dict) -> tuple[int, int] | None:
+    ev_params = item.get("eventParams")
+    if isinstance(ev_params, dict) and isinstance(ev_params.get("params"), list):
+        p_list = ev_params["params"]
+        if len(p_list) == 2:
+            s1_txt = str(p_list[0]).strip().strip("()")
+            s2_txt = str(p_list[1]).strip().strip("()")
+            if s1_txt.isdigit() and s2_txt.isdigit():
+                return int(s1_txt), int(s2_txt)
+    p_val = item.get("P") if "P" in item else item.get("parameter")
+    if p_val is not None:
+        m = re.match(r"^\s*(\d+)\s*[-:]\s*(\d+)\s*$", str(p_val).strip())
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return None
 
-    if ti == 731:
-        pf = _parse_float(p)
-        if pf is None:
-            cs_label = M731_MAP[None]
-        else:
-            cs_label = M731_MAP.get(round(pf, 3)) or M731_MAP.get(float(int(pf))) or f"CS M731 {pf}"
-        return (f"{period_prefix} CS".strip() if period_prefix else "FT CS"), cs_label
+def normalize_market_item(raw: dict, group_id=None) -> dict:
+    t_code = raw.get("T") if "T" in raw else raw.get("type")
+    g_code = raw.get("G") if "G" in raw else (raw.get("groupId") if "groupId" in raw else group_id)
+    p_val = raw.get("P") if "P" in raw else raw.get("parameter")
+    coef = raw.get("C") if "C" in raw else raw.get("cf")
+    blocked = bool(raw.get("blocked") or raw.get("B"))
+    return {
+        "T": t_code,
+        "G": g_code,
+        "P": p_val,
+        "C": coef,
+        "blocked": blocked,
+        "eventParams": raw.get("eventParams"),
+    }
 
-    if custom_name:
-        param_str = f" {p}" if p not in (None, "") and str(p) not in custom_name else ""
-        return grp, f"{pfx}{custom_name}{param_str}"
-
-    if ti in (180, 181):
-        base = "BTTS Y" if ti == 180 else "BTTS N"
-        if period_prefix:
-            base = f"{period_prefix} {base}" if SHOW_RAW_CODES else ""
-        return grp, base
-
-    base = TYPE_LABELS.get(ti, f"M{t}" if SHOW_RAW_CODES else "")
-    if not base:
-        return grp, ""
-    param_str = f" {p}" if p not in (None, "") and str(p) not in base else ""
-    return grp, f"{pfx}{base}{param_str}"
-
-
-def extract_all_markets(m_info: dict, ev_json: dict | None) -> Dict[str, List[Tuple[str, float]]]:
-    grouped: Dict[str, Dict[str, float]] = {}
-    main_btts: Tuple[Optional[float], Optional[float]] = (None, None)
-
-    def ingest_item(it: dict, fallback_group: str = "Main", period_prefix: str = "") -> None:
-        if not isinstance(it, dict) or it.get("B") or it.get("blocked"):
-            return
-        coef = it.get("C") if "C" in it else it.get("cf")
-        if not isinstance(coef, (int, float)) or float(coef) <= 1.0:
-            return
-        odd = float(coef)
-        ti_raw = it.get("T") if "T" in it else it.get("type")
+def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, dict]:
+    t_code = item.get("T")
+    g_code = item.get("G")
+    p_val = item.get("P")
+    exact = parse_exact_score_from_item(item)
+    if exact or t_code == 731 or g_code == 136:
+        if exact:
+            return f"Correct Score {exact[0]}-{exact[1]}", {
+                "kind": "exact_score",
+                "s1": exact[0],
+                "s2": exact[1],
+            }
+    if t_code == 1:
+        return opp1, {"kind": "1x2", "side": 1}
+    if t_code == 2:
+        return "X", {"kind": "1x2", "side": 0}
+    if t_code == 3:
+        return opp2, {"kind": "1x2", "side": 2}
+    if g_code == 1094 or t_code in (2210, 2211, 2212):
+        if t_code == 2210:
+            return f"After 5 Penalties - {opp1}", {"kind": "series5", "outcome": "1"}
+        if t_code == 2211:
+            return "After 5 Penalties - X", {"kind": "series5", "outcome": "X"}
+        if t_code == 2212:
+            return f"After 5 Penalties - {opp2}", {"kind": "series5", "outcome": "2"}
+    if t_code in (7, 8) and p_val is not None:
         try:
-            ti = int(ti_raw)
-        except (TypeError, ValueError):
-            ti = -1
+            line_num = float(p_val)
+            side = 1 if t_code == 7 else 2
+            team_name = opp1 if side == 1 else opp2
+            sign_str = f"+{line_num:g}" if line_num > 0 else f"{line_num:g}"
+            return f"Handicap {team_name} ({sign_str})", {
+                "kind": "handicap",
+                "side": side,
+                "line": line_num,
+            }
+        except (ValueError, TypeError):
+            pass
+    if t_code in (9, 10, 15, 16, 17, 18, 11273, 11274) and p_val is not None:
+        try:
+            line_num = float(p_val)
+            if t_code in (9, 10):
+                scope, prefix, is_over = "total", "Total", (t_code == 9)
+            elif t_code in (15, 16, 11273):
+                scope, prefix, is_over = "t1", "Individual Total 1", (t_code in (15, 11273))
+            else:
+                scope, prefix, is_over = "t2", "Individual Total 2", (t_code in (17, 11274))
+            direction = "Over" if is_over else "Under"
+            return f"{prefix} {direction} {line_num:g}", {
+                "kind": "total",
+                "scope": scope,
+                "over": is_over,
+                "line": line_num,
+            }
+        except (ValueError, TypeError):
+            pass
+    if t_code in (11, 12) and p_val is not None:
+        try:
+            min_goals = int(round(float(p_val)))
+            ans = "Yes" if t_code == 11 else "No"
+            return f"Each Team To Score {min_goals} Or More - {ans}", {
+                "kind": "btts_min",
+                "min_goals": min_goals,
+                "yes": t_code == 11,
+            }
+        except (ValueError, TypeError):
+            pass
+    if t_code in (13, 14, 182, 183):
+        is_even = t_code in (14, 183)
+        return ("Total Even - Yes" if is_even else "Total Even - No"), {
+            "kind": "even_odd",
+            "even": is_even,
+        }
+    if g_code == 2866 or t_code in (200, 205):
+        is_yes = t_code == 200
+        return f"{opp1} To Win To Nil - {'Yes' if is_yes else 'No'}", {
+            "kind": "win_to_nil",
+            "side": 1,
+            "yes": is_yes,
+        }
+    if g_code == 2867 or t_code in (195, 210):
+        is_yes = t_code == 195
+        return f"{opp2} To Win To Nil - {'Yes' if is_yes else 'No'}", {
+            "kind": "win_to_nil",
+            "side": 2,
+            "yes": is_yes,
+        }
+    if t_code in (25, 26, 2511, 2512):
+        is_yes = t_code in (25, 2511)
+        return f"Extra Penalties - {'Yes' if is_yes else 'No'}", {
+            "kind": "extra_penalties",
+            "yes": is_yes,
+        }
+    if g_code == 50 and t_code in (4118, 4119) and p_val is not None:
+        try:
+            line_num = float(p_val)
+            is_over = t_code == 4118
+            return f"Total Unconverted Penalties {'Over' if is_over else 'Under'} {line_num:g}", {
+                "kind": "unconverted_total",
+                "over": is_over,
+                "line": line_num,
+            }
+        except (ValueError, TypeError):
+            pass
+    if g_code == 11146 and t_code in (15627, 15628):
+        team_name = opp1 if t_code == 15627 else opp2
+        return f"First Unconverted Penalty - {team_name}", {
+            "kind": "first_unconverted",
+            "side": 1 if t_code == 15627 else 2,
+        }
+    if g_code == 776 and t_code in (1422, 1423, 1424, 1425) and p_val is not None:
+        shot_num = str(p_val).strip()
+        if t_code in (1422, 1423):
+            is_yes = t_code == 1422
+            return f"{opp1} To Score Its {shot_num} Penalty - {'Yes' if is_yes else 'No'}", {
+                "kind": "penalty_shot",
+                "side": 1,
+                "shot": shot_num,
+                "yes": is_yes,
+            }
+        is_yes = t_code == 1424
+        return f"{opp2} To Score Its {shot_num} Penalty - {'Yes' if is_yes else 'No'}", {
+            "kind": "penalty_shot",
+            "side": 2,
+            "shot": shot_num,
+            "yes": is_yes,
+        }
+    p_part = f" ({p_val})" if p_val not in (None, "") else ""
+    return f"Option T={t_code} G={g_code}{p_part}", {
+        "kind": "dynamic",
+        "T": t_code,
+        "G": g_code,
+        "P": p_val,
+    }
 
-        nonlocal main_btts
-        if not period_prefix and fallback_group in ("Main", "BTTS/Extra"):
-            if ti == 180:
-                main_btts = (odd, main_btts[1])
-            elif ti == 181:
-                main_btts = (main_btts[0], odd)
-
-        grp, label = _market_label(it, fallback_group, period_prefix=period_prefix)
-        if not label:
-            return
-        if ti in (180, 181) and not period_prefix:
-            ref_y, ref_n = main_btts
-            ok = (ti == 180 and (ref_y is None or abs(odd - ref_y) <= 0.08)) or (
-                ti == 181 and (ref_n is None or abs(odd - ref_n) <= 0.08)
-            )
-            if not ok and not SHOW_RAW_CODES:
-                return
-        grouped.setdefault(grp, {})[label] = odd
-
-    for it in (m_info.get("E") or []):
-        ingest_item(it, "FT Main", "")
-
-    for grp in (m_info.get("AE") or []):
-        if isinstance(grp, dict):
-            gname = str(grp.get("GN") or grp.get("N") or "FT Extra")
-            for it in (grp.get("ME") or []):
-                ingest_item(it, gname, "")
-
-    def walk_events(node: Any, period_prefix: str = "FT", group_name: str = "Events") -> None:
-        if isinstance(node, list):
-            for elem in node:
-                walk_events(elem, period_prefix, group_name)
-        elif isinstance(node, dict):
-            gid = node.get("groupId")
-            g_tag = ""
-            if gid is not None:
-                try:
-                    g_tag = GROUP_LABELS.get(int(gid), f"G{gid}" if SHOW_RAW_CODES else "")
-                except (TypeError, ValueError):
-                    g_tag = f"G{gid}" if SHOW_RAW_CODES else ""
-            raw_gname = str(node.get("name") or node.get("GN") or node.get("N") or g_tag or "")
-            gname = f"{period_prefix} {raw_gname}".strip() if raw_gname else period_prefix
-
-            if ("C" in node or "cf" in node) and ("T" in node or "type" in node or "N" in node):
-                ingest_item(node, gname, period_prefix=period_prefix)
-            for k in ("events", "eventGroups", "ME", "items", "markets"):
-                if k in node:
-                    walk_events(node[k], period_prefix, gname)
-
-    if isinstance(ev_json, dict):
-        walk_events(ev_json.get("eventGroups"), "FT", "FT Events")
-        sub_games = ev_json.get("subGamesForMainGame") or []
-        for idx, sg in enumerate(sub_games, start=1):
-            if isinstance(sg, dict):
-                period = str(sg.get("periodName") or sg.get("gameTypeName") or "").strip().upper()
-                if "1" in period or "FIRST" in period:
-                    pfx = "H1"
-                elif "2" in period or "SECOND" in period:
-                    pfx = "H2"
-                else:
-                    pfx = "H1" if idx == 1 else ("H2" if idx == 2 else f"SUB{idx}")
-                walk_events(sg.get("eventGroups") or sg.get("events") or [], pfx, f"{pfx} Markets")
-
-    return {grp: sorted(items.items()) for grp, items in grouped.items() if items}
-
-
-def _norm_key(label: str) -> str:
-    return re.sub(r"\s+", " ", str(label or "").strip().lower())
-
-
-def _pick_odds(items: List[Tuple[str, float]], patterns: List[str], limit: int = 6) -> List[Tuple[str, float]]:
-    picked: List[Tuple[str, float]] = []
-    used = set()
-    for pat in patterns:
-        rx = re.compile(pat, re.IGNORECASE)
-        for lbl, odd in items:
-            if lbl in used:
+def collect_raw_market_items(g: dict, ev_json: dict | None = None) -> list[dict]:
+    items: list[dict] = []
+    if isinstance(g.get("E"), list):
+        for it in g["E"]:
+            if isinstance(it, dict):
+                items.append(normalize_market_item(it))
+    if isinstance(g.get("AE"), list):
+        for grp in g["AE"]:
+            if isinstance(grp, dict) and isinstance(grp.get("ME"), list):
+                for it in grp["ME"]:
+                    if isinstance(it, dict):
+                        items.append(normalize_market_item(it, group_id=grp.get("G")))
+    if isinstance(ev_json, dict) and isinstance(ev_json.get("eventGroups"), list):
+        for grp in ev_json["eventGroups"]:
+            if not isinstance(grp, dict):
                 continue
-            if rx.search(lbl):
-                picked.append((lbl, odd))
-                used.add(lbl)
-                if len(picked) >= limit:
-                    return picked
-    return picked
+            gid = grp.get("groupId")
+            ev_lists = grp.get("events")
+            if isinstance(ev_lists, list):
+                for sub_list in ev_lists:
+                    if isinstance(sub_list, list):
+                        for it in sub_list:
+                            if isinstance(it, dict):
+                                items.append(normalize_market_item(it, group_id=gid))
+    return items
 
-
-def _fmt_pairs(pairs: List[Tuple[str, float]]) -> str:
-    return " | ".join(f"{lbl} {odd:.2f}" for lbl, odd in pairs)
-
-
-def _extract_period_buckets(
-    grouped: Dict[str, List[Tuple[str, float]]],
-    prefix_mode: str,
-) -> Dict[str, List[Tuple[str, float]]]:
-    merged: List[Tuple[str, float]] = []
-
-    for grp, pairs in grouped.items():
-        g_up = grp.upper()
-        is_h1 = g_up.startswith("H1") or "1ST HALF" in g_up
-        is_h2 = g_up.startswith("H2") or "2ND HALF" in g_up
-
-        if prefix_mode == "FT":
-            if is_h1 or is_h2:
-                continue
-            merged.extend(pairs)
-        elif prefix_mode == "H1":
-            if is_h1:
-                merged.extend(pairs)
-        elif prefix_mode == "H2":
-            if is_h2:
-                merged.extend(pairs)
-
-    by_norm: Dict[str, Tuple[str, float]] = {}
-    for lbl, odd in merged:
-        clean_lbl = re.sub(r"^(H1|H2|FT)\s+", "", lbl).strip()
-        if not clean_lbl or re.fullmatch(r"M\d+(\s+[\d.]+)?", clean_lbl):
+def extract_bets_from_game(
+    g: dict,
+    ev_json: dict | None = None,
+    prev_bets: list[dict] | None = None,
+) -> list[dict]:
+    opp1 = str(g.get("O1E") or g.get("O1") or "Team1").strip()
+    opp2 = str(g.get("O2E") or g.get("O2") or "Team2").strip()
+    raw_items = collect_raw_market_items(g, ev_json=ev_json)
+    prev_by_key: dict[str, dict] = {}
+    prev_by_norm: dict[str, dict] = {}
+    if isinstance(prev_bets, list):
+        for pb in prev_bets:
+            if isinstance(pb, dict):
+                if pb.get("key"):
+                    prev_by_key[str(pb["key"])] = pb
+                if pb.get("label"):
+                    prev_by_norm[_normalize_label(str(pb["label"]))] = pb
+    bets: list[dict] = []
+    seen_keys: set[str] = set()
+    seen_labels: set[str] = set()
+    for it in raw_items:
+        if it.get("blocked"):
             continue
-        nk = _norm_key(clean_lbl)
-        if nk not in by_norm:
-            by_norm[nk] = (clean_lbl, odd)
-
-    all_items = list(by_norm.values())
-    buckets: Dict[str, List[Tuple[str, float]]] = {}
-
-    x12 = _pick_odds(all_items, [r"^1x2\s*1$", r"^1x2\s*x$", r"^1x2\s*2$"], 3)
-    dc = _pick_odds(all_items, [r"^dc\s*1x$", r"^dc\s*12$", r"^dc\s*x2$"], 3)
-    tot = _pick_odds(
-        all_items,
-        [r"total\s*o\s*1\.5", r"total\s*o\s*2\.5", r"total\s*o\s*3\.5", r"total\s*u\s*2\.5", r"total\s*u\s*3\.5"],
-        5,
-    )
-    btts = _pick_odds(all_items, [r"^btts\s*y$", r"^btts\s*n$", r"^gbh\s*y$", r"^gbh\s*n$"], 4)
-    hcp = _pick_odds(all_items, [r"^hcp\s*1\s*-1\.0", r"^hcp\s*1\s*-1\.5", r"^hcp\s*2\s*1\.0", r"^hcp\s*1\b", r"^hcp\s*2\b"], 4)
-    eo = _pick_odds(all_items, [r"^even$", r"^odd$"], 2)
-    cs = _pick_odds(all_items, [r"^cs\s*1-0$", r"^cs\s*2-0$", r"^cs\s*1-1$", r"^cs\s*2-1$", r"^cs\s*0-0$"], 5)
-
-    if x12:
-        buckets["1X2"] = x12
-    if dc:
-        buckets["DC"] = dc
-    if tot:
-        buckets["Total"] = tot
-    if btts:
-        buckets["BTTS"] = btts
-    if hcp:
-        buckets["HCP"] = hcp
-    if eo:
-        buckets["EO"] = eo
-    if cs:
-        buckets["CS"] = cs
-    return buckets
-
-
-def build_copy_text(m_info: dict, grouped: Dict[str, List[Tuple[str, float]]]) -> str:
-    lines = [f"{m_info['match_label']} | {m_info['league']} | {m_info['starts_in']}"]
-    for title, mode in (("FULL TIME", "FT"), ("1ST HALF", "H1"), ("2ND HALF", "H2")):
-        buckets = _extract_period_buckets(grouped, mode)
-        if not buckets:
+        coef = it.get("C")
+        if not isinstance(coef, (int, float)) or float(coef) <= 1.0:
             continue
-        lines.append(f"--- {title} ---")
-        for b_name, pairs in buckets.items():
-            lines.append(f"[{b_name}] {_fmt_pairs(pairs)}")
-    return "\n".join(lines)[:3650]
-
-
-def fetch_events_cached(ev_id: str, headers: dict, force: bool = False) -> Tuple[dict | None, str]:
-    now = time.monotonic()
-    cached = EVENTS_CACHE.get(ev_id)
-    if not force and cached and (now - cached[0]) <= EVENTS_CACHE_TTL_SECONDS:
-        return cached[1], ""
-    data, err = http_get_json(f"{BASE_URL}{EVENTS_PATH_TMPL.format(game_id=ev_id)}", headers=headers, timeout=4.5)
-    if data is not None:
-        EVENTS_CACHE[ev_id] = (now, data)
-        return data, ""
-    if cached:
-        return cached[1], err
-    return None, err
-
-
-def refresh_categories_catalog(state: dict) -> Tuple[Dict[str, List[dict]], str]:
-    headers = dict(DEFAULT_HEADERS)
-    cookie = load_cookie()
-    if cookie:
-        headers["Cookie"] = cookie
-
-    raw_list: List[dict] = []
-    seen_ids = set()
-    last_err = ""
-
-    for url in FIFA_FEED_URLS:
-        data, err = http_get_json(url, headers=headers, timeout=6.0)
-        if err:
-            last_err = err
+        t_code = it.get("T")
+        g_code = it.get("G")
+        p_val = it.get("P")
+        exact = parse_exact_score_from_item(it)
+        p_tag = f"{exact[0]}-{exact[1]}" if exact else str(p_val)
+        uniq = f"{t_code}|{g_code}|{p_tag}"
+        if uniq in seen_keys:
             continue
-        items = data.get("Value") if isinstance(data, dict) and isinstance(data.get("Value"), list) else []
-        for g in items:
-            if not isinstance(g, dict):
-                continue
-            gid = str(g.get("I") or "")
-            if not gid or gid in seen_ids:
-                continue
-            seen_ids.add(gid)
-            raw_list.append(g)
+        seen_keys.add(uniq)
+        label, meta = build_dynamic_market_label(it, opp1, opp2)
+        norm_lbl = _normalize_label(label)
+        if norm_lbl in seen_labels:
+            continue
+        seen_labels.add(norm_lbl)
+        cur_odd = round(float(coef), 2)
+        prior = prev_by_key.get(uniq) or prev_by_norm.get(norm_lbl)
+        open_odd = float(prior["open_odd"]) if (prior and prior.get("open_odd") is not None) else cur_odd
+        bets.append({
+            "key": uniq,
+            "label": label,
+            "meta": meta,
+            "odd": cur_odd,
+            "open_odd": round(open_odd, 2),
+            "lock_odd": cur_odd,
+        })
+    return bets
 
-    if not raw_list and last_err:
-        return state.get("categories") or {}, last_err
+def _prune_old_entries(state: dict) -> None:
+    registry = state.get("prematch_registry")
+    if isinstance(registry, dict) and len(registry) > MAX_REGISTRY_ENTRIES:
+        ordered_keys = sorted(
+            registry.keys(),
+            key=lambda k: int((registry.get(k) or {}).get("timestamp") or 0),
+        )
+        for k in ordered_keys[: len(registry) - MAX_REGISTRY_ENTRIES]:
+            registry.pop(k, None)
 
-    raw_cats: Dict[str, List[dict]] = {}
-    matches_cache: Dict[str, dict] = {}
-
+def register_and_lock_bets(raw_list: list, headers: dict, state: dict) -> dict[str, dict]:
+    registry: dict[str, dict] = dict(state.get("prematch_registry") or {})
     for g in raw_list:
-        if is_penalty_only(g):
+        if not isinstance(g, dict) or g.get("I") is None:
             continue
         gid = str(g["I"])
-        league = _league_name(g)
-        opp1 = str(g.get("O1") or g.get("O1E") or "Team 1").strip()
-        opp2 = str(g.get("O2") or g.get("O2E") or "Team 2").strip()
-        sc = g.get("SC") if isinstance(g.get("SC"), dict) else {}
-        starts_in = str(sc.get("SLS") or ("LIVE" if sc.get("CP") else "PRE")).strip()
-
-        compact_e = [x for x in (g.get("E") or []) if isinstance(x, dict)]
-        compact_ae = []
-        for grp in (g.get("AE") or []):
-            if isinstance(grp, dict):
-                compact_ae.append({
-                    "GN": grp.get("GN") or grp.get("N") or "Extra",
-                    "ME": [x for x in (grp.get("ME") or []) if isinstance(x, dict)],
-                })
-
-        item = {
+        existing = registry.get(gid) if isinstance(registry.get(gid), dict) else {}
+        if existing.get("locked"):
+            continue
+        opp1 = str(g.get("O1E") or g.get("O1") or "Team1").strip()
+        opp2 = str(g.get("O2E") or g.get("O2") or "Team2").strip()
+        ev_id = get_events_game_id(g)
+        ref = build_game_referer(g, ev_id)
+        pre_feed = is_prematch_feed(g)
+        bets = existing.get("bets") or []
+        ev_json = None
+        if pre_feed:
+            ev_json = fetch_game_events(ev_id, headers, referer=ref)
+            is_fin = isinstance(ev_json, dict) and ev_json.get("isFinished") is True
+            pre_ev = is_prematch_events(ev_json)
+            if not is_fin and pre_ev:
+                fresh = extract_bets_from_game(g, ev_json=ev_json, prev_bets=bets)
+                if fresh:
+                    bets = fresh
+            pre_now = pre_ev and (not is_fin)
+            time.sleep(0.1)
+        else:
+            pre_now = False
+        registry[gid] = {
             "game_id": gid,
-            "events_id": get_events_game_id(g),
-            "league": league,
+            "ev_id": ev_id,
+            "referer": ref,
+            "code_tag": extract_match_code_tag(g),
+            "time_tag": extract_time_tag(g),
+            "timestamp": existing.get("timestamp") or extract_match_timestamp(g),
             "opp1": opp1,
             "opp2": opp2,
-            "match_label": f"{opp1} vs {opp2}",
-            "starts_in": starts_in,
-            "E": compact_e,
-            "AE": compact_ae,
+            "bets": bets,
+            "captured_at": existing.get("captured_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "locked": not pre_now,
         }
-        raw_cats.setdefault(league, []).append(item)
-        matches_cache[gid] = item
+    state["prematch_registry"] = registry
+    _prune_old_entries(state)
+    return registry
 
-    ordered_names = sorted(raw_cats.keys(), key=_league_priority)
-    categories: Dict[str, List[dict]] = {k: raw_cats[k] for k in ordered_names}
+def evaluate_bet(bet: dict, s1: int, s2: int, ps5_s1: int | None = None, ps5_s2: int | None = None) -> bool | None:
+    meta = bet.get("meta") if isinstance(bet.get("meta"), dict) else {}
+    kind = meta.get("kind")
+    total_goals = s1 + s2
+    if kind == "exact_score":
+        return (s1 == int(meta.get("s1", -1))) and (s2 == int(meta.get("s2", -1)))
+    if kind == "1x2":
+        side = meta.get("side")
+        if side == 1:
+            return s1 > s2
+        if side == 2:
+            return s2 > s1
+        if side == 0:
+            return s1 == s2
+    if kind == "handicap":
+        side = meta.get("side")
+        line = float(meta.get("line", 0.0))
+        if side == 1:
+            return (s1 + line) > s2
+        if side == 2:
+            return (s2 + line) > s1
+    if kind == "total":
+        scope = meta.get("scope", "total")
+        line = float(meta.get("line", 0.0))
+        is_over = bool(meta.get("over", True))
+        val = s1 if scope == "t1" else (s2 if scope == "t2" else total_goals)
+        if val == line:
+            return None
+        return (val > line) if is_over else (val < line)
+    if kind == "btts_min":
+        min_g = int(meta.get("min_goals", 1))
+        both_reached = (s1 >= min_g) and (s2 >= min_g)
+        return both_reached if bool(meta.get("yes", True)) else (not both_reached)
+    if kind == "even_odd":
+        is_even = (total_goals % 2) == 0
+        return is_even if bool(meta.get("even", True)) else (not is_even)
+    if kind == "win_to_nil":
+        side = meta.get("side")
+        yes = bool(meta.get("yes", True))
+        won = ((s1 > s2) and (s2 == 0)) if side == 1 else ((s2 > s1) and (s1 == 0))
+        return won if yes else (not won)
+    if kind == "extra_penalties":
+        extended = (s1 > 5) or (s2 > 5)
+        return extended if bool(meta.get("yes", True)) else (not extended)
+    if kind == "series5":
+        a1 = ps5_s1 if ps5_s1 is not None else s1
+        a2 = ps5_s2 if ps5_s2 is not None else s2
+        if ps5_s1 is None or ps5_s2 is None:
+            return None
+        outcome = meta.get("outcome")
+        if outcome == "1":
+            return a1 > a2
+        if outcome == "2":
+            return a2 > a1
+        if outcome == "X":
+            return a1 == a2
+    return None
 
-    state["categories"] = categories
-    state["matches_cache"] = matches_cache
-    return categories, ""
-
-
-def categories_keyboard(categories: Dict[str, List[dict]], page: int = 0) -> dict:
-    cat_names = list(categories.keys())
-    per_page = 24
-    total_pages = max(1, (len(cat_names) + per_page - 1) // per_page)
-    page = max(0, min(page, total_pages - 1))
-    start = page * per_page
-    end = min(len(cat_names), start + per_page)
-
-    rows = []
-    for idx in range(start, end, 2):
-        row = []
-        for c_idx in (idx, idx + 1):
-            if c_idx < end:
-                cname = cat_names[c_idx]
-                row.append({
-                    "text": f"{cname[:24]} ({len(categories[cname])})",
-                    "callback_data": f"cat:{c_idx}:0",
-                })
-        rows.append(row)
-
-    nav = []
-    if page > 0:
-        nav.append({"text": "< Prev", "callback_data": f"catpage:{page - 1}"})
-    nav.append({"text": f"{page + 1}/{total_pages}", "callback_data": "noop"})
-    if page + 1 < total_pages:
-        nav.append({"text": "Next >", "callback_data": f"catpage:{page + 1}"})
-    rows.append(nav)
-    rows.append([{"text": "Reload Leagues", "callback_data": "refresh_cats"}])
-    return {"inline_keyboard": rows}
-
-
-def matches_keyboard(cat_idx: int, matches: List[dict], page: int = 0) -> dict:
-    per_page = 20
-    total_pages = max(1, (len(matches) + per_page - 1) // per_page)
-    page = max(0, min(page, total_pages - 1))
-    start = page * per_page
-    end = min(len(matches), start + per_page)
-
-    rows = []
-    for m_idx in range(start, end):
-        m = matches[m_idx]
-        rows.append([{
-            "text": f"{m['match_label']} [{m['starts_in']}]",
-            "callback_data": f"pick:{cat_idx}:{m_idx}",
-        }])
-
-    if total_pages > 1:
-        nav = []
-        if page > 0:
-            nav.append({"text": "< Prev", "callback_data": f"cat:{cat_idx}:{page - 1}"})
-        nav.append({"text": f"{page + 1}/{total_pages}", "callback_data": "noop"})
-        if page + 1 < total_pages:
-            nav.append({"text": "Next >", "callback_data": f"cat:{cat_idx}:{page + 1}"})
-        rows.append(nav)
-
-    rows.append([
-        {"text": "< Leagues", "callback_data": "back_cats"},
-        {"text": "Refresh", "callback_data": f"cat:{cat_idx}:{page}"},
-    ])
-    return {"inline_keyboard": rows}
-
-
-def build_match_panel(state: dict, game_id: str, force_events: bool = False) -> Tuple[str, dict, Optional[str], str]:
-    headers = dict(DEFAULT_HEADERS)
-    cookie = load_cookie()
-    if cookie:
-        headers["Cookie"] = cookie
-
-    cache = state.get("matches_cache") or {}
-    m_info = cache.get(str(game_id))
-    if not m_info:
-        return (
-            "Match not found. Reload leagues.",
-            categories_keyboard(state.get("categories") or {}, 0),
-            None,
-            "",
-        )
-
-    ev_id = str(m_info.get("events_id") or game_id)
-    ev_json, ev_err = fetch_events_cached(ev_id, headers=headers, force=force_events)
-    grouped = extract_all_markets(m_info, ev_json)
-    total_markets = sum(len(v) for v in grouped.values())
-
-    if not total_markets:
-        err_note = f" ({ev_err})" if ev_err else ""
-        return (
-            f"{m_info['match_label']} | {m_info['league']}\nNo open odds{err_note}.",
-            {"inline_keyboard": [[{"text": "< Leagues", "callback_data": "back_cats"}]]},
-            None,
-            "",
-        )
-
-    first_grp = next(iter(grouped.values()))
-    first_odd = first_grp[0][1] if first_grp else 1.9
-    state.setdefault("last_picks", {})[str(game_id)] = {"odd": first_odd}
-
-    copy_block = build_copy_text(m_info, grouped)
-    state.setdefault("copy_cache", {})[str(game_id)] = copy_block
-
-    text = (
-        f"{m_info['match_label']}  |  {m_info['league']}  |  {total_markets} MKT\n"
-        f"```text\n{copy_block}\n```"
+def parse_match_score_and_status(g: dict) -> tuple[int | None, int | None, bool, int | None, int | None]:
+    sc = g.get("SC") if isinstance(g.get("SC"), dict) else {}
+    fs = sc.get("FS") if isinstance(sc.get("FS"), dict) else {}
+    s1 = _to_int_safe(fs.get("S1"))
+    s2 = _to_int_safe(fs.get("S2"))
+    if s1 is None or s2 is None:
+        s1 = _to_int_safe(sc.get("S1"))
+        s2 = _to_int_safe(sc.get("S2"))
+    ps = sc.get("PS")
+    ps5_s1, ps5_s2 = _extract_after5_from_ps(ps)
+    if (s1 is None or s2 is None) and isinstance(ps, list) and ps:
+        last_p = ps[-1]
+        if isinstance(last_p, dict):
+            s1 = _to_int_safe(last_p.get("S1"))
+            s2 = _to_int_safe(last_p.get("S2"))
+        elif isinstance(last_p, str):
+            m = re.match(r"^\s*(\d+)\s*[-:]\s*(\d+)\s*$", last_p)
+            if m:
+                s1, s2 = int(m.group(1)), int(m.group(2))
+    cps = str(sc.get("CPS") or "").lower()
+    sls = str(sc.get("SLS") or "").lower()
+    is_finished = any(
+        k in f"{cps} {sls}"
+        for k in ("final", "finish", "end", "انته", "نهاية", "завершен")
     )
-    kb = {
-        "inline_keyboard": [
-            [
-                {"text": "Copy", "callback_data": f"copy:{game_id}"},
-                {"text": "Re-Fetch", "callback_data": f"repick:{game_id}"},
-            ],
-            [
-                {"text": "Win", "callback_data": f"br:win:{game_id}"},
-                {"text": "Loss", "callback_data": f"br:loss:{game_id}"},
-            ],
-            [{"text": "< Leagues", "callback_data": "back_cats"}],
-        ]
-    }
-    return text, kb, "Markdown", copy_block
+    return s1, s2, is_finished, ps5_s1, ps5_s2
 
+def extract_from_game_events(ev_json: dict) -> tuple[int | None, int | None, bool, bool, int | None, int | None]:
+    if not isinstance(ev_json, dict):
+        return None, None, False, False, None, None
+    non_started = is_prematch_events(ev_json)
+    sc = ev_json.get("scores") if isinstance(ev_json.get("scores"), dict) else {}
+    s1 = _to_int_safe(sc.get("scoreOpp1"))
+    s2 = _to_int_safe(sc.get("scoreOpp2"))
+    ps5_s1: int | None = None
+    ps5_s2: int | None = None
+    for p_key in ("periods", "penaltySeries", "shootout", "ps"):
+        p_val = sc.get(p_key) or ev_json.get(p_key)
+        a5_1, a5_2 = _extract_after5_from_ps(p_val)
+        if a5_1 is not None and a5_2 is not None:
+            ps5_s1, ps5_s2 = a5_1, a5_2
+            break
+    detail = sc.get("fullScoreDetail") if isinstance(sc.get("fullScoreDetail"), dict) else {}
+    if s1 is None:
+        s1 = _to_int_safe(detail.get("scoreOpp1"))
+    if s2 is None:
+        s2 = _to_int_safe(detail.get("scoreOpp2"))
+    for key in ("fullScore", "score", "currentScore"):
+        txt = str(sc.get(key) or "").strip()
+        m = re.match(r"^(\d+)\s*[-:]\s*(\d+)$", txt)
+        if m:
+            s1, s2 = int(m.group(1)), int(m.group(2))
+            break
+    info_txt = str(sc.get("info") or "").lower()
+    period_name = str(sc.get("currentPeriodName") or "").lower()
+    game_status = _to_int_safe(sc.get("gameStatus"))
+    is_finished = (not non_started) and (
+        ev_json.get("isFinished") is True
+        or bool(sc.get("isFinished"))
+        or game_status == 1
+        or any(
+            k in f"{info_txt} {period_name}"
+            for k in ("game finished", "full time", "full-time", "final", "finished", "ended", "انته", "نهاية")
+        )
+    )
+    return s1, s2, is_finished, non_started, ps5_s1, ps5_s2
 
-def handle_callback(state: dict, cb: dict) -> None:
-    cb_id = str(cb.get("id") or "")
-    data_str = str(cb.get("data") or "")
-    msg_obj = cb.get("message") or {}
-    chat_id = str(((msg_obj.get("chat") or {}).get("id")) or DEFAULT_CHAT_ID)
-    message_id = msg_obj.get("message_id")
+def extract_match_code_tag(g: dict) -> str:
+    num_val = g.get("N")
+    if num_val is not None and str(num_val).strip():
+        s = re.sub(r"[^\w#]+", "", str(num_val).strip())
+        return s if s.startswith("#") else f"#N{s}"
+    return f"#{g.get('I')}"
 
-    if data_str == "noop":
-        tg_answer_callback(cb_id, "")
-        return
+def extract_time_tag(g: dict) -> str:
+    for field in ("S", "U"):
+        ts_val = g.get(field)
+        if isinstance(ts_val, (int, float)) and ts_val > 0:
+            return datetime.fromtimestamp(int(ts_val)).strftime("#t_%H_%M")
+    return datetime.now().strftime("#t_%H_%M")
 
-    try:
-        if data_str in ("back_cats", "refresh_cats"):
-            cats, err = refresh_categories_catalog(state)
-            tg_answer_callback(cb_id, "Updated")
-            txt = f"FIFA LEAGUES  ({len(cats)})" + (f"  |  {err}" if err else "")
-            kb = categories_keyboard(cats, 0)
-            if message_id and tg_edit_message(chat_id, int(message_id), txt, reply_markup=kb):
-                return
-            tg_send(txt, chat_id=chat_id, reply_markup=kb)
+def merge_best_score(prev_s1, prev_s2, new_s1, new_s2) -> tuple[int | None, int | None]:
+    if new_s1 is not None and new_s2 is not None:
+        if prev_s1 is None or prev_s2 is None:
+            return int(new_s1), int(new_s2)
+        if int(new_s1) > 0 or int(new_s2) > 0:
+            return int(new_s1), int(new_s2)
+        if int(prev_s1) > 0 or int(prev_s2) > 0:
+            return int(prev_s1), int(prev_s2)
+        return 0, 0
+    return prev_s1, prev_s2
 
-        elif data_str.startswith("catpage:"):
-            page = int(data_str.split(":", 1)[1])
-            cats = state.get("categories") or {}
-            tg_answer_callback(cb_id, f"Page {page + 1}")
-            txt = f"FIFA LEAGUES  ({len(cats)})"
-            kb = categories_keyboard(cats, page)
-            if message_id and tg_edit_message(chat_id, int(message_id), txt, reply_markup=kb):
-                return
-            tg_send(txt, chat_id=chat_id, reply_markup=kb)
+def _fmt_streak(val: int) -> str:
+    return f"+{val}" if val > 0 else str(val)
 
-        elif data_str.startswith("cat:"):
-            parts = data_str.split(":")
-            cat_idx = int(parts[1])
-            page = int(parts[2]) if len(parts) > 2 else 0
-            cats = state.get("categories") or {}
-            cat_names = list(cats.keys())
-            if 0 <= cat_idx < len(cat_names):
-                cname = cat_names[cat_idx]
-                tg_answer_callback(cb_id, cname[:40])
-                txt = f"{cname}  ({len(cats[cname])})"
-                kb = matches_keyboard(cat_idx, cats[cname], page)
-                if message_id and tg_edit_message(chat_id, int(message_id), txt, reply_markup=kb):
-                    return
-                tg_send(txt, chat_id=chat_id, reply_markup=kb)
+def _step_streak(cur: int, won: bool) -> int:
+    if won:
+        return (cur + 1) if cur > 0 else 1
+    return (cur - 1) if cur < 0 else -1
 
-        elif data_str.startswith("pick:"):
-            _, cat_idx_s, m_idx_s = data_str.split(":", 2)
-            cat_idx, m_idx = int(cat_idx_s), int(m_idx_s)
-            cats = state.get("categories") or {}
-            cat_names = list(cats.keys())
-            if 0 <= cat_idx < len(cat_names):
-                mlist = cats[cat_names[cat_idx]]
-                if 0 <= m_idx < len(mlist):
-                    gid = str(mlist[m_idx]["game_id"])
-                    tg_answer_callback(cb_id, "Copied")
-                    txt_out, kb_out, pm, copy_block = build_match_panel(state, gid, force_events=False)
-                    if message_id and tg_edit_message(chat_id, int(message_id), txt_out, reply_markup=kb_out, parse_mode=pm):
-                        if copy_block:
-                            tg_send(f"```text\n{copy_block}\n```", chat_id=chat_id, parse_mode="Markdown")
-                        return
-                    tg_send(txt_out, chat_id=chat_id, reply_markup=kb_out, parse_mode=pm)
+def _ensure_stats(state: dict) -> dict:
+    st = state.get("stats")
+    if not isinstance(st, dict):
+        st = {}
+    if not isinstance(st.get("teams"), dict):
+        st["teams"] = {}
+    if not isinstance(st.get("markets"), dict):
+        st["markets"] = {}
+    if not isinstance(st.get("streaks"), dict):
+        st["streaks"] = {}
+    if not isinstance(st.get("totals_history"), list):
+        st["totals_history"] = []
+    if not isinstance(st.get("h2h"), dict):
+        st["h2h"] = {}
+    state["stats"] = st
+    return st
 
-        elif data_str.startswith("copy:"):
-            gid = data_str.split(":", 1)[1]
-            copy_txt = (state.get("copy_cache") or {}).get(gid)
-            if not copy_txt:
-                _, _, _, copy_txt = build_match_panel(state, gid, force_events=False)
-            tg_answer_callback(cb_id, "Copied")
-            if copy_txt:
-                tg_send(f"```text\n{copy_txt}\n```", chat_id=chat_id, parse_mode="Markdown")
+def _ensure_team_row(teams_map: dict, team: str) -> dict:
+    row = teams_map.get(team)
+    if not isinstance(row, dict):
+        row = {
+            "played": 0,
+            "wins": 0,
+            "losses": 0,
+            "draws": 0,
+            "streak": 0,
+            "last_match": "-",
+        }
+        teams_map[team] = row
+    return row
 
-        elif data_str.startswith("repick:"):
-            gid = data_str.split(":", 1)[1]
-            tg_answer_callback(cb_id, "Synced")
-            txt_out, kb_out, pm, _ = build_match_panel(state, gid, force_events=True)
-            if message_id and tg_edit_message(chat_id, int(message_id), txt_out, reply_markup=kb_out, parse_mode=pm):
-                return
-            tg_send(txt_out, chat_id=chat_id, reply_markup=kb_out, parse_mode=pm)
+def _ensure_market_row(markets_map: dict, key: str, label: str) -> dict:
+    row = markets_map.get(key)
+    if not isinstance(row, dict):
+        row = {
+            "label": label,
+            "played": 0,
+            "wins": 0,
+            "losses": 0,
+            "streak": 0,
+        }
+        markets_map[key] = row
+    else:
+        row["label"] = label
+    return row
 
-        elif data_str.startswith("br:"):
-            _, outcome, gid = data_str.split(":", 2)
-            pick = (state.get("last_picks") or {}).get(gid) or {}
-            odd = float(pick.get("odd") or 1.9)
-            br = BankrollState.from_dict(state.get("bankroll"))
-            delta = br.settle(outcome == "win", odd=odd)
-            state["bankroll"] = br.to_dict()
-            tg_answer_callback(cb_id, "Saved")
-            txt = f"BALANCE: {br.units:+.2f}u  ({delta:+.2f}u)\nW: {br.wins}  |  L: {br.losses}"
-            if message_id and tg_edit_message(chat_id, int(message_id), txt, reply_markup=MAIN_KEYBOARD):
-                return
-            tg_send(txt, chat_id=chat_id, reply_markup=MAIN_KEYBOARD)
-    except Exception as exc:
-        tg_answer_callback(cb_id, "Error")
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] CB error: {exc}")
+def _ensure_streak_row(streaks_map: dict, key: str, title: str) -> dict:
+    row = streaks_map.get(key)
+    if not isinstance(row, dict):
+        row = {
+            "title": title,
+            "streak": 0,
+        }
+        streaks_map[key] = row
+    else:
+        row["title"] = title
+    return row
 
+def _h2h_key(opp1: str, opp2: str) -> str:
+    a, b = sorted([opp1.strip(), opp2.strip()])
+    return f"{a} || {b}"
 
-def process_updates(state: dict) -> None:
-    offset = int(state.get("tg_offset") or 0)
-    res = tg_api_call("getUpdates", {"offset": offset, "timeout": 15}, timeout=20.0)
-    if not isinstance(res, dict) or not res.get("ok"):
-        return
+def _classify_market_group(bet: dict) -> str:
+    meta = bet.get("meta") if isinstance(bet.get("meta"), dict) else {}
+    kind = meta.get("kind")
+    if kind == "1x2":
+        return "1X2"
+    if kind in ("total", "even_odd"):
+        return "Total"
+    if kind == "btts_min":
+        return "Both"
+    if kind == "extra_penalties":
+        return "Extra"
+    if kind == "handicap":
+        return "Handicap"
+    if kind == "exact_score":
+        return "Correct"
+    if kind == "win_to_nil":
+        return "Win To Nil"
+    return "Other"
 
-    for upd in res.get("result") or []:
-        uid = int(upd.get("update_id") or 0)
-        state["tg_offset"] = uid + 1
+def _unevaluable_type_name(bet: dict) -> str:
+    meta = bet.get("meta") if isinstance(bet.get("meta"), dict) else {}
+    kind = meta.get("kind")
+    if kind == "series5":
+        return "After 5 Penalties"
+    if kind == "first_unconverted":
+        return "First Unconverted Penalty"
+    if kind == "penalty_shot":
+        return "To Score Its Penalty"
+    if kind == "unconverted_total":
+        return "Total Unconverted Penalties"
+    if kind == "total":
+        return "Total (Push)"
+    return str(bet.get("label") or kind or "Unevaluable")
 
-        cb = upd.get("callback_query")
-        if isinstance(cb, dict):
-            handle_callback(state, cb)
-            continue
-
-        msg = upd.get("message") or upd.get("channel_post") or {}
-        txt = str(msg.get("text") or "").strip()
-        chat_id = str((msg.get("chat") or {}).get("id") or DEFAULT_CHAT_ID)
-        if not txt:
-            continue
-
-        if txt in ("/start", "/menu", BTN_CATEGORIES, BTN_REFRESH):
-            cats, err = refresh_categories_catalog(state)
-            body = f"FIFA LEAGUES  ({len(cats)})" + (f"\n{err}" if err else "")
-            tg_send(body, chat_id=chat_id, reply_markup=categories_keyboard(cats, 0))
-        elif txt == BTN_BANKROLL:
-            br = BankrollState.from_dict(state.get("bankroll"))
-            tg_send(
-                f"BALANCE: {br.units:+.2f}u\nW: {br.wins}  |  L: {br.losses}",
-                chat_id=chat_id,
-                reply_markup=MAIN_KEYBOARD,
-            )
-
-
-def main() -> None:
-    state = load_json(STATE_FILE, {
-        "bankroll": BankrollState().to_dict(),
-        "last_picks": {},
-        "copy_cache": {},
-    })
-    tg_api_call("deleteWebhook", {"drop_pending_updates": False}, timeout=6.0)
-    refresh_categories_catalog(state)
-    save_json(STATE_FILE, state)
-
-    while True:
-        try:
-            process_updates(state)
-            save_json(STATE_FILE, state)
-        except Exception as exc:
-            print(f"[{datetime.now().strftime('%H:%M:%S')}] Loop error: {exc}")
-            time.sleep(1.0)
-
-
-if __name__ == "__main__":
-    main()
+def _format_market_stat_line(m_row: dict, match_res_txt: str) -> str:
+    m_played = int(m_row["played"])
+    m_wins = int(m_row["wins"])
+    m_losses = int(m_row["losses"])
+    m_pct = (m_wins / m_played * 100.0) if m_played > 0 else 0.0
+    m_streak = _fmt_streak(int(m_row["streak"]))
+    return (
+        f"  • {m_row['label']}: {match_res_txt} | لعب {m_played} | "
+        f"فايز {m_wins} | خاسر {m_losses} | نسبة {m_pct:.1f}% | سلسلة {m_streak}"
+    )
