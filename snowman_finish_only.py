@@ -18,20 +18,21 @@ EVENTS_PATH_TMPL = (
     "?cfView=3&countEvents=250&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en_GB&ref=288"
 )
 
-STATE_FILE = "fifa18_penalty_state.json"
+STATE_FILE = "penalty18fifabot_state.json"
 COOKIE_FILE = "coinplay_cookie.txt"
 
 POLL_INTERVAL_SECONDS = 5
 MISSING_CYCLES_TO_FINISH = 2
 
+# New bot: @penalty18fifabot
 TG_BOT_TOKEN = os.environ.get(
     "TG_BOT_TOKEN",
-    "9049376413:AAFJiuMw8iZd0VHemz7-N7o88Kz4YPnsB3c",
+    "9266677577:AAG0ZJfaRVkW_vTUG8QgI8dcsh3j_TJW9eg",
 ).strip()
-CHANNEL_ID = os.environ.get(
-    "TG_CHANNEL_ID",
-    "-1005923565055",
-).strip()
+
+# Put your NEW channel ID here (or set TG_CHANNEL_ID env var)
+NEW_CHANNEL_ID = "-1005923565055"
+CHANNEL_ID = os.environ.get("TG_CHANNEL_ID", NEW_CHANNEL_ID).strip()
 
 EMBEDDED_COOKIE = (
     "typeBetNames=full; coefview=0; "
@@ -130,41 +131,47 @@ def http_get_json(url: str, headers: dict | None = None) -> dict | None:
         return None
 
 
-def http_post_json(url: str, payload: dict) -> dict | None:
+def tg_send_message(text: str) -> bool:
+    if not TG_BOT_TOKEN or not CHANNEL_ID:
+        print("[TG] Missing token or CHANNEL_ID")
+        return False
+
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": str(CHANNEL_ID),
+        "text": text[:4096],
+        "disable_web_page_preview": True,
+    }
+
     sess = get_requests_session()
     if sess is not None:
-        for attempt in range(2):
-            try:
-                resp = sess.post(url, json=payload, headers={"Connection": "close"}, timeout=15)
-                if resp.status_code != 200:
-                    return None
-                return resp.json()
-            except Exception:
-                if attempt == 0:
-                    time.sleep(0.5)
-                    continue
-                return None
+        try:
+            resp = sess.post(url, json=payload, timeout=15)
+            data = resp.json() if resp.content else {}
+            if resp.status_code == 200 and data.get("ok"):
+                return True
+            print(f"[TG ERR] HTTP {resp.status_code}: {data}")
+            return False
+        except Exception as exc:
+            print(f"[TG EXC] {exc}")
+            return False
 
     body = json.dumps(payload).encode("utf-8")
     req = Request(url, data=body, headers={"Content-Type": "application/json", "Connection": "close"}, method="POST")
     try:
         with urlopen(req, timeout=15) as res:
-            return json.loads(res.read().decode("utf-8", errors="replace"))
-    except (HTTPError, URLError, json.JSONDecodeError, Exception):
-        return None
-
-
-def tg_send_message(text: str) -> None:
-    if not TG_BOT_TOKEN or not CHANNEL_ID:
-        return
-    http_post_json(
-        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-        {
-            "chat_id": str(CHANNEL_ID),
-            "text": text,
-            "disable_web_page_preview": True,
-        },
-    )
+            data = json.loads(res.read().decode("utf-8", errors="replace"))
+            if data.get("ok"):
+                return True
+            print(f"[TG ERR] {data}")
+            return False
+    except HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        print(f"[TG HTTP {e.code}] {err_body[:300]}")
+        return False
+    except Exception as exc:
+        print(f"[TG EXC] {exc}")
+        return False
 
 
 def _to_int_safe(val) -> int | None:
@@ -484,7 +491,6 @@ def extract_bets_from_game(g: dict, ev_json: dict | None = None) -> list[dict]:
 
 
 def register_and_lock_bets(raw_list: list, headers: dict, state: dict) -> dict[str, dict]:
-    """يلتقط الرهانات حصراً أثناء مرحلة PreMatch ويجمّدها بمجرد البدء أو الانتهاء."""
     registry: dict[str, dict] = dict(state.get("prematch_registry") or {})
 
     for g in raw_list:
@@ -787,9 +793,8 @@ def sync_once(cookie: str, state: dict) -> None:
 
         if rec["finished"] and gid not in posted_ids and rec.get("s1") is not None and rec.get("s2") is not None:
             msg = format_match_message(rec)
-            if msg:
+            if msg and tg_send_message(msg):
                 posted_ids.add(gid)
-                tg_send_message(msg)
         time.sleep(0.15)
 
     for gid, prev in list(last_seen.items()):
@@ -805,9 +810,8 @@ def sync_once(cookie: str, state: dict) -> None:
                     prev["s1"], prev["s2"] = ev_s1, ev_s2
             if prev.get("s1") is not None and prev.get("s2") is not None:
                 msg = format_match_message(prev)
-                if msg:
+                if msg and tg_send_message(msg):
                     posted_ids.add(gid)
-                    tg_send_message(msg)
             last_seen.pop(gid, None)
 
     state["posted_ids"] = list(posted_ids)[-500:]
@@ -824,6 +828,7 @@ def sync_once(cookie: str, state: dict) -> None:
 def main() -> None:
     cookie = load_cookie()
     state = load_json(STATE_FILE, {})
+    print(f"Bot ready -> chat_id={CHANNEL_ID} | state={STATE_FILE}")
     while True:
         try:
             sync_once(cookie, state)
@@ -834,4 +839,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
