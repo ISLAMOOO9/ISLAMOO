@@ -1,3 +1,4 @@
+تم إزالة كل حدود الاقتطاع ([:18] و [:14] و 4050 حرف) في تنسيق الرسائل، والآن البوت يرسل كل الأودز بدون حذف عبر تقسيم الرسالة تلقائياً إلى عدة رسائل (sendMessage ثم editMessageText لكل جزء) إذا تجاوز النص حد تيليجرام (4096 حرف)، مع إبقاء نتيجة المباراة المنتهية ثابتة وتحديث جزء المباراة القادمة.
 import json
 import os
 import re
@@ -20,7 +21,7 @@ FEED_PATH_ALL = (
 )
 EVENTS_PATH_TMPL = (
     "/service-api/main-live-feed/v3/gameEvents"
-    "?cfView=3&countEvents=750&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en_GB&ref=288"
+    "?cfView=3&countEvents=1000&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en_GB&ref=288"
 )
 
 STATE_FILE = "penalty18fifabot_state.json"
@@ -31,13 +32,10 @@ NEXT_REFRESH_SECONDS = 12
 MISSING_CYCLES_TO_FINISH = 4
 ALLOW_ZERO_ZERO_UNCONFIRMED = False
 
-# New bot: @penalty18fifabot
 TG_BOT_TOKEN = os.environ.get(
     "TG_BOT_TOKEN",
     "9266677577:AAG0ZJfaRVkW_vTUG8QgI8dcsh3j_TJW9eg",
 ).strip()
-
-# Put your NEW channel ID here (or pass TG_CHANNEL_ID env var)
 CHANNEL_ID = os.environ.get(
     "TG_CHANNEL_ID",
     "-1005923565055",
@@ -576,7 +574,23 @@ def extract_time_tag(g: dict) -> str:
     return datetime.now().strftime("#t_%H_%M")
 
 
-def format_finished_header(rec: dict) -> str:
+def _split_lines_into_chunks(header: str, lines: list[str], max_len: int = 4000) -> list[str]:
+    if not lines:
+        return [header]
+    chunks: list[str] = []
+    cur = header
+    for ln in lines:
+        candidate = f"{cur}\n{ln}"
+        if len(candidate) > max_len:
+            chunks.append(cur)
+            cur = f"{header} (تابع)\n{ln}"
+        else:
+            cur = candidate
+    chunks.append(cur)
+    return chunks
+
+
+def format_finished_chunks(rec: dict) -> list[str]:
     s1, s2 = int(rec["s1"]), int(rec["s2"])
     code_tag = rec.get("code_tag") or f"#{rec.get('id')}"
     time_tag = rec.get("time_tag") or datetime.now().strftime("#t_%H_%M")
@@ -586,18 +600,18 @@ def format_finished_header(rec: dict) -> str:
 
     raw_bets = rec.get("bets") if isinstance(rec.get("bets"), list) else []
     if not raw_bets:
-        return f"{header}\nلا توجد رهانات مسجلة قبل البداية"
+        return [f"{header}\nلا توجد رهانات مسجلة قبل البداية"]
 
     lines = [
         f"{'✅' if (won := evaluate_bet(b, s1, s2)) is True else ('❌' if won is False else '▫️')} {b['label']} {float(b['odd']):.3f}".rstrip("0").rstrip(".")
-        for b in raw_bets[:18]
+        for b in raw_bets
     ]
-    return f"{header}\n" + "\n".join(lines)
+    return _split_lines_into_chunks(header, lines)
 
 
-def format_next_match_section(next_rec: dict | None) -> str:
+def format_next_match_chunks(next_rec: dict | None) -> list[str]:
     if not next_rec:
-        return "\n\n⏭️ القادمة: لا توجد مباراة قادمة متاحة حالياً\n⏳ لم تبدأ بعد"
+        return ["⏭️ القادمة: لا توجد مباراة قادمة متاحة حالياً\n⏳ لم تبدأ بعد"]
 
     opp1 = next_rec.get("opp1") or "Team1"
     opp2 = next_rec.get("opp2") or "Team2"
@@ -612,21 +626,22 @@ def format_next_match_section(next_rec: dict | None) -> str:
     else:
         status_line = "⏳ لم تبدأ بعد"
 
+    header = f"⏭️ القادمة {tag}: {opp1} vs {opp2}\n{status_line}"
     bets = next_rec.get("bets") or []
-    odds_lines = [
+    if not bets:
+        return [f"{header}\n▫️ لا توجد أودز متاحة بعد"]
+
+    lines = [
         f"▫️ {b['label']} {float(b['odd']):.3f}".rstrip("0").rstrip(".")
-        for b in bets[:14]
+        for b in bets
     ]
-    odds_block = "\n".join(odds_lines) if odds_lines else "▫️ لا توجد أودز متاحة بعد"
-    return f"\n\n⏭️ القادمة {tag}: {opp1} vs {opp2}\n{odds_block}\n{status_line}"
+    return _split_lines_into_chunks(header, lines)
 
 
-def build_combined_message(finished_rec: dict, next_rec: dict | None) -> str:
-    base = format_finished_header(finished_rec)
-    tail = format_next_match_section(next_rec)
-    if len(base) + len(tail) > 4050:
-        base = base[: max(800, 4050 - len(tail) - 20)] + "\n..."
-    return base + tail
+def build_combined_chunks(finished_rec: dict, next_rec: dict | None) -> list[str]:
+    fin_chunks = format_finished_chunks(finished_rec)
+    next_chunks = format_next_match_chunks(next_rec)
+    return fin_chunks + next_chunks
 
 
 def pick_next_prematch(raw_list: list, registry: dict, exclude_gid: str, posted_ids: set) -> dict | None:
@@ -685,6 +700,17 @@ def save_json(path: str, data) -> None:
         pass
 
 
+def send_chunks_with_ids(chunks: list[str]) -> list[dict] | None:
+    sent: list[dict] = []
+    for txt in chunks:
+        msg_id = tg_send_message(txt)
+        if not msg_id:
+            return None
+        sent.append({"msg_id": msg_id, "last_text": txt})
+        time.sleep(0.25)
+    return sent
+
+
 def refresh_linked_next_matches(raw_list: list, headers: dict, state: dict) -> None:
     linked_map: dict = dict(state.get("linked_next_map") or {})
     registry: dict = dict(state.get("prematch_registry") or {})
@@ -694,9 +720,9 @@ def refresh_linked_next_matches(raw_list: list, headers: dict, state: dict) -> N
     for fin_gid, entry in list(linked_map.items()):
         if not isinstance(entry, dict) or entry.get("done"):
             continue
-        msg_id = int(entry.get("msg_id") or 0)
+        messages = entry.get("messages") or []
         next_rec = entry.get("next_rec")
-        if msg_id <= 0 or not isinstance(next_rec, dict):
+        if not messages or not isinstance(next_rec, dict):
             continue
         if now_ts - float(entry.get("last_edit_ts") or 0) < NEXT_REFRESH_SECONDS:
             continue
@@ -733,14 +759,26 @@ def refresh_linked_next_matches(raw_list: list, headers: dict, state: dict) -> N
                 next_rec["status"] = "live"
 
         fin_rec = entry.get("finished_rec") or {}
-        combined = build_combined_message(fin_rec, next_rec)
-        if combined != entry.get("last_text"):
-            if tg_edit_message(msg_id, combined):
-                entry["last_text"] = combined
-                entry["next_rec"] = next_rec
-                entry["last_edit_ts"] = now_ts
-        else:
-            entry["last_edit_ts"] = now_ts
+        fin_chunks = format_finished_chunks(fin_rec)
+        next_chunks = format_next_match_chunks(next_rec)
+
+        fin_count = int(entry.get("fin_chunks_count") or len(fin_chunks))
+        next_messages = messages[fin_count:]
+        for idx, ntxt in enumerate(next_chunks):
+            if idx < len(next_messages):
+                m_entry = next_messages[idx]
+                msg_id = int(m_entry.get("msg_id") or 0)
+                if msg_id > 0 and ntxt != m_entry.get("last_text"):
+                    if tg_edit_message(msg_id, ntxt):
+                        m_entry["last_text"] = ntxt
+            else:
+                msg_id = tg_send_message(ntxt)
+                if msg_id:
+                    messages.append({"msg_id": msg_id, "last_text": ntxt})
+
+        entry["messages"] = messages
+        entry["next_rec"] = next_rec
+        entry["last_edit_ts"] = now_ts
 
         if next_gid in registry:
             registry[next_gid]["bets"] = next_rec.get("bets") or registry[next_gid].get("bets") or []
@@ -834,16 +872,17 @@ def sync_once(cookie: str, state: dict) -> None:
         if rec["finished"] and gid not in posted_ids and rec.get("s1") is not None and rec.get("s2") is not None:
             if not (rec["s1"] == 0 and rec["s2"] == 0 and not rec.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
                 next_rec = pick_next_prematch(raw_list, registry, gid, posted_ids)
-                msg = build_combined_message(rec, next_rec)
-                msg_id = tg_send_message(msg)
-                if msg_id:
+                fin_chunks = format_finished_chunks(rec)
+                next_chunks = format_next_match_chunks(next_rec)
+                sent = send_chunks_with_ids(fin_chunks + next_chunks)
+                if sent:
                     posted_ids.add(gid)
-                    if next_rec and msg_id > 0:
+                    if next_rec:
                         linked_next_map[gid] = {
-                            "msg_id": msg_id,
+                            "messages": sent,
+                            "fin_chunks_count": len(fin_chunks),
                             "finished_rec": rec,
                             "next_rec": next_rec,
-                            "last_text": msg,
                             "last_edit_ts": time.time(),
                             "done": False,
                         }
@@ -862,16 +901,17 @@ def sync_once(cookie: str, state: dict) -> None:
             if prev.get("s1") is not None and prev.get("s2") is not None:
                 if not (prev["s1"] == 0 and prev["s2"] == 0 and not prev.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
                     next_rec = pick_next_prematch(raw_list, registry, gid, posted_ids)
-                    msg = build_combined_message(prev, next_rec)
-                    msg_id = tg_send_message(msg)
-                    if msg_id:
+                    fin_chunks = format_finished_chunks(prev)
+                    next_chunks = format_next_match_chunks(next_rec)
+                    sent = send_chunks_with_ids(fin_chunks + next_chunks)
+                    if sent:
                         posted_ids.add(gid)
-                        if next_rec and msg_id > 0:
+                        if next_rec:
                             linked_next_map[gid] = {
-                                "msg_id": msg_id,
+                                "messages": sent,
+                                "fin_chunks_count": len(fin_chunks),
                                 "finished_rec": prev,
                                 "next_rec": next_rec,
-                                "last_text": msg,
                                 "last_edit_ts": time.time(),
                                 "done": False,
                             }
@@ -906,3 +946,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
