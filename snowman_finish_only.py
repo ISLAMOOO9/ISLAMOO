@@ -28,7 +28,7 @@ COOKIE_FILE = "coinplay_cookie.txt"
 
 POLL_INTERVAL_SECONDS = 5
 LIVE_EDIT_INTERVAL_SECONDS = 6
-NEXT_PREMATCH_DELAY_SECONDS = 8   # "بشويش" بين رمي مباراة قبل البداية والتي بعدها
+MAX_ACTIVE_IN_CHANNEL = 2       # 1 لايف + 1 اللي بعدها فقط؛ الباقي في الطابور
 MISSING_CYCLES_TO_FINISH = 4
 ALLOW_ZERO_ZERO_UNCONFIRMED = False
 
@@ -663,16 +663,18 @@ def sync_once(cookie: str, state: dict) -> None:
     raw_list = data.get("Value") if isinstance(data.get("Value"), list) else []
     matches: dict = dict(state.get("matches") or {})
     missing: dict = dict(state.get("missing") or {})
-    active_ids: set[str] = set()
+    active_ids_in_channel: list[str] = [str(x) for x in (state.get("active_in_channel") or [])]
+    queue: list[str] = [str(x) for x in (state.get("queue") or [])]
+    active_feed_ids: set[str] = set()
     now_ts = time.time()
 
-    # ترتيب المباريات القادمة حسب وقت البداية لرميها "بشويش" واحدة تلو الأخرى
-    prematch_queue: list[tuple[float, str]] = []
+    # 1) تحديث بيانات جميع المباريات من الفيد (بدون إرسال للقناة بعد)
+    feed_order: list[tuple[float, str, bool]] = []
     for g in raw_list:
         if not isinstance(g, dict) or g.get("I") is None:
             continue
         gid = str(g["I"])
-        active_ids.add(gid)
+        active_feed_ids.add(gid)
         missing[gid] = 0
 
         opp1 = str(g.get("O1E") or g.get("O1") or "Team1").strip()
@@ -697,12 +699,11 @@ def sync_once(cookie: str, state: dict) -> None:
             "confirmed_finish": False,
         }
 
-        # إذا انتهت وسُجلت نهائياً في رسالتها، لا نعيد رميها ولا نعدلها
         if rec.get("phase") == "finished" and rec.get("messages"):
             matches[gid] = rec
             continue
 
-        need_events = rec.get("phase") in ("new", "prematch", "live")
+        need_events = (gid in active_ids_in_channel) or rec.get("phase") in ("new", "prematch", "live")
         ev_json = fetch_game_events(ev_id, headers, referer=ref) if need_events else None
         ev_s1, ev_s2, ev_finished, ev_non_started = extract_from_game_events(ev_json)
         s1, s2, feed_finished = parse_match_score_and_status(g)
@@ -721,99 +722,114 @@ def sync_once(cookie: str, state: dict) -> None:
                 rec["bets"] = fresh_bets
 
         rec["confirmed_finish"] = bool(rec.get("confirmed_finish")) or confirmed_finish
+        rec["feed_finished"] = bool(finished)
+        rec["is_pre"] = bool(is_pre)
         matches[gid] = rec
 
-        if is_pre:
-            if not rec.get("messages") and rec.get("bets"):
-                ts_val = g.get("S") or g.get("U") or 0
-                try:
-                    ts_num = float(ts_val)
-                except Exception:
-                    ts_num = 0.0
-                prematch_queue.append((ts_num, gid))
-            continue
+        ts_val = g.get("S") or g.get("U") or 0
+        try:
+            ts_num = float(ts_val)
+        except Exception:
+            ts_num = 0.0
+        feed_order.append((ts_num, gid, not is_pre))
+        time.sleep(0.08)
 
-        # المباراة بدأت (لايف أو انتهت)
-        if finished and rec.get("s1") is not None and rec.get("s2") is not None:
-            if not (rec["s1"] == 0 and rec["s2"] == 0 and not rec.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
-                rec["phase"] = "finished"
-                if rec.get("messages"):
-                    rec["messages"] = edit_match_messages(rec, "finished", rec["messages"])
-                else:
-                    sent = send_match_messages(rec, "finished")
-                    if sent:
-                        rec["messages"] = sent
-                rec["last_edit_ts"] = now_ts
-        else:
-            rec["phase"] = "live"
-            if not rec.get("messages"):
-                sent = send_match_messages(rec, "live")
-                if sent:
-                    rec["messages"] = sent
-                    rec["last_edit_ts"] = now_ts
-            elif now_ts - float(rec.get("last_edit_ts") or 0) >= LIVE_EDIT_INTERVAL_SECONDS:
-                rec["messages"] = edit_match_messages(rec, "live", rec["messages"])
-                rec["last_edit_ts"] = now_ts
-
-        matches[gid] = rec
-        time.sleep(0.12)
-
-    # رمي المباريات القادمة "بشويش" واحدة تلو الأخرى
-    prematch_queue.sort(key=lambda x: x[0])
-    last_pre_ts = float(state.get("last_prematch_send_ts") or 0)
-    for _, gid in prematch_queue:
-        if time.time() - last_pre_ts < NEXT_PREMATCH_DELAY_SECONDS:
-            break
+    # 2) معالجة المباريات الموجودة حالياً في القناة (لايف / إنهاء بـ edit)
+    remaining_channel: list[str] = []
+    for gid in active_ids_in_channel:
         rec = matches.get(gid)
-        if not rec or rec.get("messages"):
+        if not rec:
             continue
-        rec["phase"] = "prematch"
-        sent = send_match_messages(rec, "prematch")
-        if sent:
-            rec["messages"] = sent
-            rec["last_edit_ts"] = time.time()
-            last_pre_ts = time.time()
-            matches[gid] = rec
+        if rec.get("phase") == "finished":
+            continue
 
-    # المباريات اللي اختفت من الفيد: نسجل نتيجتها النهائية بـ edit على نفس الرسالة
-    for gid, rec in list(matches.items()):
-        if gid in active_ids or rec.get("phase") == "finished":
-            continue
-        missing[gid] = int(missing.get(gid) or 0) + 1
-        if missing[gid] >= MISSING_CYCLES_TO_FINISH:
+        is_missing = gid not in active_feed_ids
+        if is_missing:
+            missing[gid] = int(missing.get(gid) or 0) + 1
+
+        finished = bool(rec.get("feed_finished"))
+        if is_missing and missing[gid] >= MISSING_CYCLES_TO_FINISH:
             ev_json = fetch_game_events(str(rec.get("ev_id") or gid), headers, referer=rec.get("referer"))
             ev_s1, ev_s2, ev_fin, ev_non_started = extract_from_game_events(ev_json)
             if not ev_non_started and ev_s1 is not None and ev_s2 is not None:
                 rec["s1"], rec["s2"] = ev_s1, ev_s2
             rec["confirmed_finish"] = bool(rec.get("confirmed_finish")) or ev_fin or has_confirmed_finish_signal(None, ev_json)
-            if rec.get("s1") is not None and rec.get("s2") is not None:
-                if not (rec["s1"] == 0 and rec["s2"] == 0 and not rec.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
-                    rec["phase"] = "finished"
-                    if rec.get("messages"):
-                        rec["messages"] = edit_match_messages(rec, "finished", rec["messages"])
-                    else:
-                        sent = send_match_messages(rec, "finished")
-                        if sent:
-                            rec["messages"] = sent
-            matches[gid] = rec
+            finished = True
+
+        if finished and rec.get("s1") is not None and rec.get("s2") is not None:
+            if not (rec["s1"] == 0 and rec["s2"] == 0 and not rec.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
+                rec["phase"] = "finished"
+                if rec.get("messages"):
+                    rec["messages"] = edit_match_messages(rec, "finished", rec["messages"])
+                rec["last_edit_ts"] = now_ts
+                matches[gid] = rec
+                continue  # انتهت وخرجت من الخانات النشطة ليحل مكانها التالي في الطابور
+
+        if not rec.get("is_pre"):
+            rec["phase"] = "live"
+            if rec.get("messages") and (now_ts - float(rec.get("last_edit_ts") or 0) >= LIVE_EDIT_INTERVAL_SECONDS):
+                rec["messages"] = edit_match_messages(rec, "live", rec["messages"])
+                rec["last_edit_ts"] = now_ts
+        remaining_channel.append(gid)
+
+    active_ids_in_channel = remaining_channel
+
+    # 3) تحديث الطابور (اللايف أولاً ثم القادمة حسب وقت البداية)
+    feed_order.sort(key=lambda x: (0 if x[2] else 1, x[0]))
+    known_set = set(active_ids_in_channel) | set(queue)
+    for _, gid, _ in feed_order:
+        rec = matches.get(gid)
+        if not rec or rec.get("phase") == "finished":
+            continue
+        if gid not in known_set:
+            queue.append(gid)
+            known_set.add(gid)
+
+    # تنظيف الطابور من المباريات المنتهية
+    queue = [
+        gid for gid in queue
+        if gid not in active_ids_in_channel
+        and matches.get(gid, {}).get("phase") != "finished"
+        and (gid in active_feed_ids or matches.get(gid, {}).get("messages"))
+    ]
+
+    # 4) ملء الخانات النشطة في القناة بحد أقصى 2 (اللايف + اللي بعدها من الطابور)
+    while len(active_ids_in_channel) < MAX_ACTIVE_IN_CHANNEL and queue:
+        next_gid = queue.pop(0)
+        rec = matches.get(next_gid)
+        if not rec or rec.get("phase") == "finished":
+            continue
+        phase = "prematch" if rec.get("is_pre") else "live"
+        if not rec.get("messages"):
+            sent = send_match_messages(rec, phase)
+            if not sent:
+                queue.insert(0, next_gid)
+                break
+            rec["messages"] = sent
+        else:
+            rec["messages"] = edit_match_messages(rec, phase, rec["messages"])
+        rec["phase"] = phase
+        rec["last_edit_ts"] = time.time()
+        matches[next_gid] = rec
+        active_ids_in_channel.append(next_gid)
+        time.sleep(0.3)
 
     state["matches"] = matches
     state["missing"] = missing
-    state["last_prematch_send_ts"] = last_pre_ts
+    state["active_in_channel"] = active_ids_in_channel
+    state["queue"] = queue
     save_json(STATE_FILE, state)
 
-    live_cnt = sum(1 for r in matches.values() if r.get("phase") == "live")
-    fin_cnt = sum(1 for r in matches.values() if r.get("phase") == "finished")
     print(
         f"[{datetime.now().strftime('%H:%M:%S')}] Feed: {len(raw_list)} | "
-        f"Live: {live_cnt} | Finished: {fin_cnt}"
+        f"InChannel: {len(active_ids_in_channel)}/{MAX_ACTIVE_IN_CHANNEL} | Queue: {len(queue)}"
     )
 
 
 def main() -> None:
     cookie = load_cookie()
     state = load_json(STATE_FILE, {})
-    print(f"Ready -> chat_id={CHANNEL_ID} | state={STATE_FILE} | delay={NEXT_PREMATCH_DELAY_SECONDS}s")
+    print(f"Ready -> chat_id={CHANNEL_ID} | state={STATE_FILE} | max_active={MAX_ACTIVE_IN_CHANNEL}")
     while True:
         try:
             sync_once(cookie, state)
