@@ -28,7 +28,6 @@ COOKIE_FILE = "coinplay_cookie.txt"
 
 POLL_INTERVAL_SECONDS = 5
 LIVE_EDIT_INTERVAL_SECONDS = 6
-MAX_ACTIVE_IN_CHANNEL = 2       # 1 لايف + 1 اللي بعدها فقط؛ الباقي في الطابور
 MISSING_CYCLES_TO_FINISH = 4
 ALLOW_ZERO_ZERO_UNCONFIRMED = False
 
@@ -663,13 +662,14 @@ def sync_once(cookie: str, state: dict) -> None:
     raw_list = data.get("Value") if isinstance(data.get("Value"), list) else []
     matches: dict = dict(state.get("matches") or {})
     missing: dict = dict(state.get("missing") or {})
-    active_ids_in_channel: list[str] = [str(x) for x in (state.get("active_in_channel") or [])]
-    queue: list[str] = [str(x) for x in (state.get("queue") or [])]
+    live_gid: str | None = state.get("live_gid")
+    next_gid: str | None = state.get("next_gid")
     active_feed_ids: set[str] = set()
     now_ts = time.time()
 
-    # 1) تحديث بيانات جميع المباريات من الفيد (بدون إرسال للقناة بعد)
-    feed_order: list[tuple[float, str, bool]] = []
+    live_candidates: list[tuple[float, str]] = []
+    pre_candidates: list[tuple[float, str]] = []
+
     for g in raw_list:
         if not isinstance(g, dict) or g.get("I") is None:
             continue
@@ -703,7 +703,7 @@ def sync_once(cookie: str, state: dict) -> None:
             matches[gid] = rec
             continue
 
-        need_events = (gid in active_ids_in_channel) or rec.get("phase") in ("new", "prematch", "live")
+        need_events = gid in (live_gid, next_gid) or rec.get("phase") in ("new", "prematch", "live")
         ev_json = fetch_game_events(ev_id, headers, referer=ref) if need_events else None
         ev_s1, ev_s2, ev_finished, ev_non_started = extract_from_game_events(ev_json)
         s1, s2, feed_finished = parse_match_score_and_status(g)
@@ -731,105 +731,120 @@ def sync_once(cookie: str, state: dict) -> None:
             ts_num = float(ts_val)
         except Exception:
             ts_num = 0.0
-        feed_order.append((ts_num, gid, not is_pre))
+
+        if not is_pre and not finished:
+            live_candidates.append((ts_num, gid))
+        elif is_pre:
+            pre_candidates.append((ts_num, gid))
         time.sleep(0.08)
 
-    # 2) معالجة المباريات الموجودة حالياً في القناة (لايف / إنهاء بـ edit)
-    remaining_channel: list[str] = []
-    for gid in active_ids_in_channel:
-        rec = matches.get(gid)
-        if not rec:
-            continue
-        if rec.get("phase") == "finished":
-            continue
+    live_candidates.sort(key=lambda x: x[0])
+    pre_candidates.sort(key=lambda x: x[0])
 
-        is_missing = gid not in active_feed_ids
-        if is_missing:
-            missing[gid] = int(missing.get(gid) or 0) + 1
-
-        finished = bool(rec.get("feed_finished"))
-        if is_missing and missing[gid] >= MISSING_CYCLES_TO_FINISH:
-            ev_json = fetch_game_events(str(rec.get("ev_id") or gid), headers, referer=rec.get("referer"))
-            ev_s1, ev_s2, ev_fin, ev_non_started = extract_from_game_events(ev_json)
-            if not ev_non_started and ev_s1 is not None and ev_s2 is not None:
-                rec["s1"], rec["s2"] = ev_s1, ev_s2
-            rec["confirmed_finish"] = bool(rec.get("confirmed_finish")) or ev_fin or has_confirmed_finish_signal(None, ev_json)
-            finished = True
-
-        if finished and rec.get("s1") is not None and rec.get("s2") is not None:
-            if not (rec["s1"] == 0 and rec["s2"] == 0 and not rec.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
-                rec["phase"] = "finished"
-                if rec.get("messages"):
-                    rec["messages"] = edit_match_messages(rec, "finished", rec["messages"])
-                rec["last_edit_ts"] = now_ts
-                matches[gid] = rec
-                continue  # انتهت وخرجت من الخانات النشطة ليحل مكانها التالي في الطابور
-
-        if not rec.get("is_pre"):
-            rec["phase"] = "live"
-            if rec.get("messages") and (now_ts - float(rec.get("last_edit_ts") or 0) >= LIVE_EDIT_INTERVAL_SECONDS):
-                rec["messages"] = edit_match_messages(rec, "live", rec["messages"])
-                rec["last_edit_ts"] = now_ts
-        remaining_channel.append(gid)
-
-    active_ids_in_channel = remaining_channel
-
-    # 3) تحديث الطابور (اللايف أولاً ثم القادمة حسب وقت البداية)
-    feed_order.sort(key=lambda x: (0 if x[2] else 1, x[0]))
-    known_set = set(active_ids_in_channel) | set(queue)
-    for _, gid, _ in feed_order:
-        rec = matches.get(gid)
+    # 1) فحص المباراة الشغالة الحالية
+    if live_gid:
+        rec = matches.get(live_gid)
         if not rec or rec.get("phase") == "finished":
-            continue
-        if gid not in known_set:
-            queue.append(gid)
-            known_set.add(gid)
-
-    # تنظيف الطابور من المباريات المنتهية
-    queue = [
-        gid for gid in queue
-        if gid not in active_ids_in_channel
-        and matches.get(gid, {}).get("phase") != "finished"
-        and (gid in active_feed_ids or matches.get(gid, {}).get("messages"))
-    ]
-
-    # 4) ملء الخانات النشطة في القناة بحد أقصى 2 (اللايف + اللي بعدها من الطابور)
-    while len(active_ids_in_channel) < MAX_ACTIVE_IN_CHANNEL and queue:
-        next_gid = queue.pop(0)
-        rec = matches.get(next_gid)
-        if not rec or rec.get("phase") == "finished":
-            continue
-        phase = "prematch" if rec.get("is_pre") else "live"
-        if not rec.get("messages"):
-            sent = send_match_messages(rec, phase)
-            if not sent:
-                queue.insert(0, next_gid)
-                break
-            rec["messages"] = sent
+            live_gid = None
         else:
-            rec["messages"] = edit_match_messages(rec, phase, rec["messages"])
-        rec["phase"] = phase
-        rec["last_edit_ts"] = time.time()
-        matches[next_gid] = rec
-        active_ids_in_channel.append(next_gid)
-        time.sleep(0.3)
+            is_missing = live_gid not in active_feed_ids
+            if is_missing:
+                missing[live_gid] = int(missing.get(live_gid) or 0) + 1
+            finished = bool(rec.get("feed_finished"))
+            if is_missing and missing[live_gid] >= MISSING_CYCLES_TO_FINISH:
+                ev_json = fetch_game_events(str(rec.get("ev_id") or live_gid), headers, referer=rec.get("referer"))
+                ev_s1, ev_s2, ev_fin, ev_non_started = extract_from_game_events(ev_json)
+                if not ev_non_started and ev_s1 is not None and ev_s2 is not None:
+                    rec["s1"], rec["s2"] = ev_s1, ev_s2
+                rec["confirmed_finish"] = bool(rec.get("confirmed_finish")) or ev_fin or has_confirmed_finish_signal(None, ev_json)
+                finished = True
+
+            if finished and rec.get("s1") is not None and rec.get("s2") is not None:
+                if not (rec["s1"] == 0 and rec["s2"] == 0 and not rec.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
+                    rec["phase"] = "finished"
+                    if rec.get("messages"):
+                        rec["messages"] = edit_match_messages(rec, "finished", rec["messages"])
+                    rec["last_edit_ts"] = now_ts
+                    matches[live_gid] = rec
+                    live_gid = None
+            else:
+                rec["phase"] = "live"
+                if rec.get("messages") and (now_ts - float(rec.get("last_edit_ts") or 0) >= LIVE_EDIT_INTERVAL_SECONDS):
+                    rec["messages"] = edit_match_messages(rec, "live", rec["messages"])
+                    rec["last_edit_ts"] = now_ts
+                matches[live_gid] = rec
+
+    # 2) إذا بدأت المباراة الموالية، تتحول فوراً إلى الشغالة
+    if next_gid:
+        nrec = matches.get(next_gid)
+        if nrec and nrec.get("phase") == "finished":
+            next_gid = None
+        elif nrec and not nrec.get("is_pre") and next_gid in active_feed_ids:
+            if live_gid is None:
+                live_gid = next_gid
+                next_gid = None
+                nrec["phase"] = "live"
+                if nrec.get("messages"):
+                    nrec["messages"] = edit_match_messages(nrec, "live", nrec["messages"])
+                nrec["last_edit_ts"] = now_ts
+                matches[live_gid] = nrec
+
+    # 3) تعيين مباراة شغالة واحدة إذا لم تكن موجودة
+    if live_gid is None and live_candidates:
+        chosen_live = live_candidates[0][1]
+        rec = matches.get(chosen_live)
+        if rec and rec.get("phase") != "finished":
+            rec["phase"] = "live"
+            if not rec.get("messages"):
+                sent = send_match_messages(rec, "live")
+                if sent:
+                    rec["messages"] = sent
+            else:
+                rec["messages"] = edit_match_messages(rec, "live", rec["messages"])
+            rec["last_edit_ts"] = time.time()
+            matches[chosen_live] = rec
+            live_gid = chosen_live
+
+    # 4) ضمان وجود مباراة موالية واحدة فقط (مرمية وتنتظر البداية)
+    if next_gid and (next_gid == live_gid or next_gid not in active_feed_ids or matches.get(next_gid, {}).get("phase") == "finished"):
+        next_gid = None
+
+    if next_gid is None:
+        for _, gid in pre_candidates:
+            if gid == live_gid:
+                continue
+            rec = matches.get(gid)
+            if not rec or rec.get("phase") == "finished":
+                continue
+            rec["phase"] = "prematch"
+            if not rec.get("messages"):
+                sent = send_match_messages(rec, "prematch")
+                if sent:
+                    rec["messages"] = sent
+                    rec["last_edit_ts"] = time.time()
+                    matches[gid] = rec
+                    next_gid = gid
+                    break
+            else:
+                next_gid = gid
+                break
 
     state["matches"] = matches
     state["missing"] = missing
-    state["active_in_channel"] = active_ids_in_channel
-    state["queue"] = queue
+    state["live_gid"] = live_gid
+    state["next_gid"] = next_gid
     save_json(STATE_FILE, state)
 
     print(
         f"[{datetime.now().strftime('%H:%M:%S')}] Feed: {len(raw_list)} | "
-        f"InChannel: {len(active_ids_in_channel)}/{MAX_ACTIVE_IN_CHANNEL} | Queue: {len(queue)}"
+        f"Live: {live_gid or '-'} | Next: {next_gid or '-'}"
     )
 
 
 def main() -> None:
     cookie = load_cookie()
     state = load_json(STATE_FILE, {})
-    print(f"Ready -> chat_id={CHANNEL_ID} | state={STATE_FILE} | max_active={MAX_ACTIVE_IN_CHANNEL}")
+    print(f"Ready -> chat_id={CHANNEL_ID} | state={STATE_FILE} (1 Live + 1 Next only)")
     while True:
         try:
             sync_once(cookie, state)
