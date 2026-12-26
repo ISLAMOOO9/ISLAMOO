@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -304,7 +305,6 @@ def update_score_safely(rec: dict, s1: int | None, s2: int | None, is_finished: 
         rec["s2"] = int(s2)
         return
 
-    # منع تصفير النتيجة إلى 0:0 بعد تسجيل أهداف سابقاً
     if had_goals and (rec.get("phase") in ("live", "finished") or is_finished):
         if rec.get("last_valid_s1") is not None and rec.get("last_valid_s2") is not None:
             rec["s1"] = int(rec["last_valid_s1"])
@@ -544,6 +544,13 @@ def extract_bets_from_game(g: dict, ev_json: dict | None = None) -> list[dict]:
     return bets
 
 
+def bets_fingerprint(bets: list[dict]) -> str:
+    if not bets:
+        return ""
+    raw = "|".join(f"{b.get('label')}:{b.get('odd')}" for b in bets)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
 def evaluate_bet(bet: dict, s1: int, s2: int) -> bool | None:
     meta = bet.get("meta") if isinstance(bet.get("meta"), dict) else {}
     kind = meta.get("kind")
@@ -718,6 +725,28 @@ def edit_match_messages(rec: dict, phase: str, entries: list[dict]) -> list[dict
     return updated
 
 
+def sync_match_prematch_bets(rec: dict, g: dict, ev_json: dict | None, matches: dict) -> None:
+    if rec.get("prematch_bets_locked"):
+        return
+    fresh_bets = extract_bets_from_game(g, ev_json)
+    if not fresh_bets:
+        return
+    fp = bets_fingerprint(fresh_bets)
+    gid = str(rec.get("id"))
+    pair_tag = f"{rec.get('opp1')}|{rec.get('opp2')}"
+    copied_from_other = False
+    for other_gid, other_rec in matches.items():
+        if str(other_gid) == gid:
+            continue
+        other_pair = f"{other_rec.get('opp1')}|{other_rec.get('opp2')}"
+        if other_pair == pair_tag and other_rec.get("bets_fp") == fp and other_rec.get("time_tag") != rec.get("time_tag"):
+            copied_from_other = True
+            break
+    if not rec.get("prematch_bets") or (rec.get("phase") == "new" and not copied_from_other):
+        rec["prematch_bets"] = fresh_bets
+        rec["bets_fp"] = fp
+
+
 def load_json(path: str, default):
     if not os.path.exists(path):
         return default
@@ -772,7 +801,7 @@ def sync_once(cookie: str, state: dict) -> None:
         ev_id = get_events_game_id(g)
         ref = build_game_referer(g, ev_id)
 
-        rec = matches.get(gid) or {
+        rec = dict(matches.get(gid) or {
             "id": gid,
             "ev_id": ev_id,
             "referer": ref,
@@ -781,6 +810,8 @@ def sync_once(cookie: str, state: dict) -> None:
             "opp1": opp1,
             "opp2": opp2,
             "prematch_bets": [],
+            "bets_fp": "",
+            "prematch_bets_locked": False,
             "s1": None,
             "s2": None,
             "had_goals": False,
@@ -790,7 +821,8 @@ def sync_once(cookie: str, state: dict) -> None:
             "messages": [],
             "last_edit_ts": 0.0,
             "confirmed_finish": False,
-        }
+        })
+        rec["id"] = gid
 
         if rec.get("phase") == "finished" and rec.get("messages"):
             matches[gid] = rec
@@ -808,10 +840,8 @@ def sync_once(cookie: str, state: dict) -> None:
         update_score_safely(rec, s1, s2, is_finished=finished)
 
         is_pre = is_prematch_feed(g) or ev_non_started
-        if is_pre and not rec.get("prematch_bets"):
-            fresh_bets = extract_bets_from_game(g, ev_json)
-            if fresh_bets:
-                rec["prematch_bets"] = fresh_bets
+        if is_pre:
+            sync_match_prematch_bets(rec, g, ev_json, matches)
 
         rec["confirmed_finish"] = bool(rec.get("confirmed_finish")) or confirmed_finish
         rec["feed_finished"] = bool(finished)
@@ -853,6 +883,7 @@ def sync_once(cookie: str, state: dict) -> None:
             if finished and rec.get("s1") is not None and rec.get("s2") is not None:
                 if not (rec["s1"] == 0 and rec["s2"] == 0 and not rec.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
                     rec["phase"] = "finished"
+                    rec["prematch_bets_locked"] = True
                     if rec.get("messages"):
                         rec["messages"] = edit_match_messages(rec, "finished", rec["messages"])
                     rec["last_edit_ts"] = now_ts
@@ -860,6 +891,7 @@ def sync_once(cookie: str, state: dict) -> None:
                     live_gid = None
             else:
                 rec["phase"] = "live"
+                rec["prematch_bets_locked"] = True
                 if rec.get("messages") and (now_ts - float(rec.get("last_edit_ts") or 0) >= LIVE_EDIT_INTERVAL_SECONDS):
                     rec["messages"] = edit_match_messages(rec, "live", rec["messages"])
                     rec["last_edit_ts"] = now_ts
@@ -877,6 +909,7 @@ def sync_once(cookie: str, state: dict) -> None:
                     update_score_safely(rec, ev_s1, ev_s2, is_finished=True)
                 if rec.get("s1") is not None and rec.get("s2") is not None:
                     rec["phase"] = "finished"
+                    rec["prematch_bets_locked"] = True
                     rec["messages"] = edit_match_messages(rec, "finished", rec["messages"])
                     matches[gid] = rec
 
@@ -889,6 +922,7 @@ def sync_once(cookie: str, state: dict) -> None:
                 live_gid = next_gid
                 next_gid = None
                 nrec["phase"] = "live"
+                nrec["prematch_bets_locked"] = True
                 if nrec.get("messages"):
                     nrec["messages"] = edit_match_messages(nrec, "live", nrec["messages"])
                 nrec["last_edit_ts"] = now_ts
@@ -899,6 +933,7 @@ def sync_once(cookie: str, state: dict) -> None:
         rec = matches.get(chosen_live)
         if rec and rec.get("phase") != "finished":
             rec["phase"] = "live"
+            rec["prematch_bets_locked"] = True
             if not rec.get("messages"):
                 sent = send_match_messages(rec, "live")
                 if sent:
@@ -924,6 +959,7 @@ def sync_once(cookie: str, state: dict) -> None:
                 sent = send_match_messages(rec, "prematch")
                 if sent:
                     rec["messages"] = sent
+                    rec["prematch_bets_locked"] = True
                     rec["last_edit_ts"] = time.time()
                     matches[gid] = rec
                     next_gid = gid
@@ -947,7 +983,7 @@ def sync_once(cookie: str, state: dict) -> None:
 def main() -> None:
     cookie = load_cookie()
     state = load_json(STATE_FILE, {})
-    print(f"Ready -> chat_id={CHANNEL_ID} | state={STATE_FILE} (score lock + 1 Live + 1 Next)")
+    print(f"Ready -> chat_id={CHANNEL_ID} | state={STATE_FILE} (clean rebuild)")
     while True:
         try:
             sync_once(cookie, state)
