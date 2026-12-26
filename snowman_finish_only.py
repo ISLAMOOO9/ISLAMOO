@@ -284,6 +284,38 @@ def has_confirmed_finish_signal(g: dict | None, ev_json: dict | None) -> bool:
     return False
 
 
+def update_score_safely(rec: dict, s1: int | None, s2: int | None, is_finished: bool = False) -> None:
+    if s1 is None or s2 is None:
+        return
+
+    prev_s1 = rec.get("s1")
+    prev_s2 = rec.get("s2")
+    had_goals = bool(rec.get("had_goals"))
+
+    if (prev_s1 is not None and prev_s2 is not None) and (int(prev_s1) > 0 or int(prev_s2) > 0):
+        had_goals = True
+        rec["had_goals"] = True
+
+    if s1 > 0 or s2 > 0:
+        rec["had_goals"] = True
+        rec["last_valid_s1"] = int(s1)
+        rec["last_valid_s2"] = int(s2)
+        rec["s1"] = int(s1)
+        rec["s2"] = int(s2)
+        return
+
+    # منع تصفير النتيجة إلى 0:0 بعد تسجيل أهداف سابقاً
+    if had_goals and (rec.get("phase") in ("live", "finished") or is_finished):
+        if rec.get("last_valid_s1") is not None and rec.get("last_valid_s2") is not None:
+            rec["s1"] = int(rec["last_valid_s1"])
+            rec["s2"] = int(rec["last_valid_s2"])
+        return
+
+    if prev_s1 is None and prev_s2 is None:
+        rec["s1"] = 0
+        rec["s2"] = 0
+
+
 def parse_exact_score_from_item(item: dict) -> tuple[int, int] | None:
     ev_params = item.get("eventParams")
     if isinstance(ev_params, dict) and isinstance(ev_params.get("params"), list):
@@ -751,6 +783,9 @@ def sync_once(cookie: str, state: dict) -> None:
             "prematch_bets": [],
             "s1": None,
             "s2": None,
+            "had_goals": False,
+            "last_valid_s1": None,
+            "last_valid_s2": None,
             "phase": "new",
             "messages": [],
             "last_edit_ts": 0.0,
@@ -770,8 +805,7 @@ def sync_once(cookie: str, state: dict) -> None:
 
         if ev_s1 is not None and ev_s2 is not None:
             s1, s2 = ev_s1, ev_s2
-        if s1 is not None and s2 is not None:
-            rec["s1"], rec["s2"] = s1, s2
+        update_score_safely(rec, s1, s2, is_finished=finished)
 
         is_pre = is_prematch_feed(g) or ev_non_started
         if is_pre and not rec.get("prematch_bets"):
@@ -812,7 +846,7 @@ def sync_once(cookie: str, state: dict) -> None:
                 ev_json = fetch_game_events(str(rec.get("ev_id") or live_gid), headers, referer=rec.get("referer"))
                 ev_s1, ev_s2, ev_fin, ev_non_started = extract_from_game_events(ev_json)
                 if not ev_non_started and ev_s1 is not None and ev_s2 is not None:
-                    rec["s1"], rec["s2"] = ev_s1, ev_s2
+                    update_score_safely(rec, ev_s1, ev_s2, is_finished=True)
                 rec["confirmed_finish"] = bool(rec.get("confirmed_finish")) or ev_fin or has_confirmed_finish_signal(None, ev_json)
                 finished = True
 
@@ -840,7 +874,7 @@ def sync_once(cookie: str, state: dict) -> None:
                 ev_json = fetch_game_events(str(rec.get("ev_id") or gid), headers, referer=rec.get("referer"))
                 ev_s1, ev_s2, ev_fin, ev_non_started = extract_from_game_events(ev_json)
                 if not ev_non_started and ev_s1 is not None and ev_s2 is not None:
-                    rec["s1"], rec["s2"] = ev_s1, ev_s2
+                    update_score_safely(rec, ev_s1, ev_s2, is_finished=True)
                 if rec.get("s1") is not None and rec.get("s2") is not None:
                     rec["phase"] = "finished"
                     rec["messages"] = edit_match_messages(rec, "finished", rec["messages"])
@@ -913,7 +947,7 @@ def sync_once(cookie: str, state: dict) -> None:
 def main() -> None:
     cookie = load_cookie()
     state = load_json(STATE_FILE, {})
-    print(f"Ready -> chat_id={CHANNEL_ID} | state={STATE_FILE} (strict edit + frozen prematch bets)")
+    print(f"Ready -> chat_id={CHANNEL_ID} | state={STATE_FILE} (score lock + 1 Live + 1 Next)")
     while True:
         try:
             sync_once(cookie, state)
