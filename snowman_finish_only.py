@@ -31,13 +31,10 @@ NEXT_REFRESH_SECONDS = 12
 MISSING_CYCLES_TO_FINISH = 4
 ALLOW_ZERO_ZERO_UNCONFIRMED = False
 
-# New bot: @penalty18fifabot
 TG_BOT_TOKEN = os.environ.get(
     "TG_BOT_TOKEN",
     "9266677577:AAG0ZJfaRVkW_vTUG8QgI8dcsh3j_TJW9eg",
 ).strip()
-
-# Put your NEW channel ID here (or pass TG_CHANNEL_ID env var)
 CHANNEL_ID = os.environ.get(
     "TG_CHANNEL_ID",
     "-1005923565055",
@@ -219,6 +216,11 @@ def _slugify(txt: str) -> str:
     return s or "match"
 
 
+def _hashtag_team(name: str) -> str:
+    cleaned = re.sub(r"[^\w\u0400-\u04FF]+", "", (name or "").strip())
+    return f"#{cleaned}" if cleaned else "#Team"
+
+
 def get_events_game_id(g: dict) -> str:
     for k in ("CI", "constId", "MG", "mainGameId", "I"):
         if g.get(k) is not None and str(g.get(k)).strip():
@@ -341,7 +343,7 @@ def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, d
     g_code = item.get("G")
     p_val = item.get("P")
     period = str(item.get("period") or "").strip()
-    pfx = f"[{period}] " if period else ""
+    pfx = f"[{period}] " if period and period != "FT" else ""
 
     exact = parse_exact_score_from_item(item)
     if exact or t_code == 731 or g_code == 136:
@@ -349,33 +351,17 @@ def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, d
             return f"{pfx}Correct Score {exact[0]}-{exact[1]}", {"kind": "exact_score", "s1": exact[0], "s2": exact[1]}
 
     if t_code == 1:
-        return f"{pfx}{opp1}", {"kind": "1x2", "side": 1}
+        return f"{pfx}П1", {"kind": "1x2", "side": 1}
     if t_code == 2:
         return f"{pfx}X", {"kind": "1x2", "side": 0}
     if t_code == 3:
-        return f"{pfx}{opp2}", {"kind": "1x2", "side": 2}
-
-    # Double Chance (1X, 12, X2)
-    if t_code in (4, 5, 6):
-        mapping = {4: (f"{opp1} or X", "1X"), 5: (f"{opp1} or {opp2}", "12"), 6: (f"X or {opp2}", "X2")}
-        lbl, dc = mapping[t_code]
-        return f"{pfx}{lbl}", {"kind": "dc", "dc": dc}
-
-    if g_code == 1094 or t_code in (2210, 2211, 2212):
-        if t_code == 2210:
-            return f"{pfx}After 5 Penalties - {opp1}", {"kind": "series5", "outcome": "1"}
-        if t_code == 2211:
-            return f"{pfx}After 5 Penalties - X", {"kind": "series5", "outcome": "X"}
-        if t_code == 2212:
-            return f"{pfx}After 5 Penalties - {opp2}", {"kind": "series5", "outcome": "2"}
+        return f"{pfx}П2", {"kind": "1x2", "side": 2}
 
     if t_code in (7, 8) and p_val is not None:
         try:
             line_num = float(p_val)
             side = 1 if t_code == 7 else 2
-            team_name = opp1 if side == 1 else opp2
-            sign_str = f"+{line_num:g}" if line_num > 0 else f"{line_num:g}"
-            return f"{pfx}Handicap {team_name} ({sign_str})", {"kind": "handicap", "side": side, "line": line_num}
+            return f"{pfx}Фора {side} ({line_num:+g})", {"kind": "handicap", "side": side, "line": line_num}
         except (ValueError, TypeError):
             pass
 
@@ -383,85 +369,37 @@ def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, d
         try:
             line_num = float(p_val)
             if t_code in (9, 10):
-                scope, prefix, is_over = "total", "Total", (t_code == 9)
+                scope, is_over = "total", (t_code == 9)
             elif t_code in (15, 16, 11273):
-                scope, prefix, is_over = "t1", "Individual Total 1", (t_code in (15, 11273))
+                scope, is_over = "t1", (t_code in (15, 11273))
             else:
-                scope, prefix, is_over = "t2", "Individual Total 2", (t_code in (17, 11274))
-            direction = "Over" if is_over else "Under"
-            return f"{pfx}{prefix} {direction} {line_num:g}", {"kind": "total", "scope": scope, "over": is_over, "line": line_num}
+                scope, is_over = "t2", (t_code in (17, 11274))
+            side_lbl = "Б" if is_over else "М"
+            return f"{pfx}{scope}:{line_num:g}:{side_lbl}", {"kind": "total", "scope": scope, "over": is_over, "line": line_num}
         except (ValueError, TypeError):
             pass
 
     if t_code in (11, 12) and p_val is not None:
         try:
             min_goals = int(round(float(p_val)))
-            ans = "Yes" if t_code == 11 else "No"
-            return f"{pfx}Each Team To Score {min_goals} Or More - {ans}", {"kind": "btts_min", "min_goals": min_goals, "yes": t_code == 11}
+            ans = "Да" if t_code == 11 else "Нет"
+            return f"{pfx}ОЗ {min_goals} {ans}", {"kind": "btts_min", "min_goals": min_goals, "yes": t_code == 11}
         except (ValueError, TypeError):
             pass
 
     if t_code in (13, 14, 182, 183):
         is_even = t_code in (14, 183)
-        return (f"{pfx}Total Even - Yes" if is_even else f"{pfx}Total Even - No"), {"kind": "even_odd", "even": is_even}
-
-    if g_code == 2866 or t_code in (200, 205):
-        is_yes = t_code == 200
-        return f"{pfx}{opp1} To Win To Nil - {'Yes' if is_yes else 'No'}", {"kind": "win_to_nil", "side": 1, "yes": is_yes}
-    if g_code == 2867 or t_code in (195, 210):
-        is_yes = t_code == 195
-        return f"{pfx}{opp2} To Win To Nil - {'Yes' if is_yes else 'No'}", {"kind": "win_to_nil", "side": 2, "yes": is_yes}
-
-    if t_code in (25, 26, 2511, 2512):
-        is_yes = t_code in (25, 2511)
-        return f"{pfx}Extra Penalties - {'Yes' if is_yes else 'No'}", {"kind": "extra_penalties", "yes": is_yes}
-
-    if g_code == 50 and t_code in (4118, 4119) and p_val is not None:
-        try:
-            line_num = float(p_val)
-            is_over = t_code == 4118
-            return f"{pfx}Total Unconverted Penalties {'Over' if is_over else 'Under'} {line_num:g}", {
-                "kind": "unconverted_total",
-                "over": is_over,
-                "line": line_num,
-            }
-        except (ValueError, TypeError):
-            pass
-
-    if g_code == 11146 and t_code in (15627, 15628):
-        team_name = opp1 if t_code == 15627 else opp2
-        return f"{pfx}First Unconverted Penalty - {team_name}", {"kind": "first_unconverted", "side": 1 if t_code == 15627 else 2}
-
-    if g_code == 776 and t_code in (1422, 1423, 1424, 1425) and p_val is not None:
-        shot_num = str(p_val).strip()
-        if t_code in (1422, 1423):
-            is_yes = t_code == 1422
-            return f"{pfx}{opp1} To Score Its {shot_num} Penalty - {'Yes' if is_yes else 'No'}", {
-                "kind": "penalty_shot",
-                "side": 1,
-                "shot": shot_num,
-                "yes": is_yes,
-            }
-        is_yes = t_code == 1424
-        return f"{pfx}{opp2} To Score Its {shot_num} Penalty - {'Yes' if is_yes else 'No'}", {
-            "kind": "penalty_shot",
-            "side": 2,
-            "shot": shot_num,
-            "yes": is_yes,
-        }
+        return (f"{pfx}ЧЁТ Да" if is_even else f"{pfx}ЧЁТ Нет"), {"kind": "even_odd", "even": is_even}
 
     raw_name = str(item.get("name") or "").strip()
-    if raw_name and not raw_name.isdigit():
-        p_part = f" ({p_val})" if p_val not in (None, "") else ""
-        return f"{pfx}{raw_name}{p_part}", {"kind": "dynamic", "T": t_code, "G": g_code, "P": p_val}
-
     p_part = f" ({p_val})" if p_val not in (None, "") else ""
-    return f"{pfx}Option T={t_code} G={g_code}{p_part}", {"kind": "dynamic", "T": t_code, "G": g_code, "P": p_val}
+    if raw_name and not raw_name.isdigit():
+        return f"{pfx}{raw_name}{p_part}", {"kind": "dynamic", "T": t_code, "G": g_code, "P": p_val}
+    return f"{pfx}T={t_code} G={g_code}{p_part}", {"kind": "dynamic", "T": t_code, "G": g_code, "P": p_val}
 
 
 def collect_raw_market_items(g: dict, ev_json: dict | None = None) -> list[dict]:
     items: list[dict] = []
-
     for it in (g.get("E") or []):
         if isinstance(it, dict):
             items.append(normalize_market_item(it, period_tag="FT"))
@@ -482,12 +420,9 @@ def collect_raw_market_items(g: dict, ev_json: dict | None = None) -> list[dict]
             return
         if not isinstance(node, dict):
             return
-
         gid = node.get("groupId") if node.get("groupId") is not None else (node.get("G") if node.get("G") is not None else group_id)
-
         if _extract_coef(node) is not None and ("T" in node or "type" in node or "eventParams" in node):
             items.append(normalize_market_item(node, group_id=gid, period_tag=period_tag))
-
         for k in ("events", "ME", "E", "markets", "odds", "items", "eventGroups", "subGames", "subGamesForMainGame", "childGames"):
             if k in node:
                 walk_node(node[k], period_tag, group_id=gid)
@@ -499,7 +434,6 @@ def collect_raw_market_items(g: dict, ev_json: dict | None = None) -> list[dict]
             walk_node(sg, f"H{idx}")
         for idx, sg in enumerate(ev_json.get("subGames") or [], start=1):
             walk_node(sg, f"S{idx}")
-
     return items
 
 
@@ -528,50 +462,152 @@ def extract_bets_from_game(g: dict, ev_json: dict | None = None) -> list[dict]:
     return bets
 
 
-def evaluate_bet(bet: dict, s1: int, s2: int) -> bool | None:
-    meta = bet.get("meta") if isinstance(bet.get("meta"), dict) else {}
-    kind = meta.get("kind")
-    total_goals = s1 + s2
-    if kind == "exact_score":
-        return (s1 == int(meta.get("s1", -1))) and (s2 == int(meta.get("s2", -1)))
-    if kind == "1x2":
-        side = meta.get("side")
-        return (s1 > s2) if side == 1 else ((s2 > s1) if side == 2 else (s1 == s2))
-    if kind == "dc":
-        dc = meta.get("dc")
-        if dc == "1X":
-            return s1 >= s2
-        if dc == "12":
-            return s1 != s2
-        if dc == "X2":
-            return s2 >= s1
-    if kind == "handicap":
-        side, line = meta.get("side"), float(meta.get("line", 0.0))
-        return ((s1 + line) > s2) if side == 1 else ((s2 + line) > s1)
-    if kind == "total":
-        scope, line, is_over = meta.get("scope", "total"), float(meta.get("line", 0.0)), bool(meta.get("over", True))
-        val = s1 if scope == "t1" else (s2 if scope == "t2" else total_goals)
-        if val == line:
+def _fmt_odd(val) -> str:
+    if val is None:
+        return "—"
+    return f"{float(val):.3f}".rstrip("0").rstrip(".")
+
+
+def _build_statistica_lines(rec: dict) -> list[str]:
+    bets = rec.get("bets") if isinstance(rec.get("bets"), list) else []
+    p1 = p2 = None
+    totals: dict[str, dict[str, float | None]] = {}
+    t1_map: dict[str, dict[str, float | None]] = {}
+    t2_map: dict[str, dict[str, float | None]] = {}
+    btts_map: dict[int, dict[str, float | None]] = {}
+    even_yes = even_no = None
+    extra_lines: list[str] = []
+
+    for b in bets:
+        meta = b.get("meta") if isinstance(b.get("meta"), dict) else {}
+        odd = float(b.get("odd") or 0)
+        kind = meta.get("kind")
+        if kind == "1x2":
+            if meta.get("side") == 1:
+                p1 = odd
+            elif meta.get("side") == 2:
+                p2 = odd
+        elif kind == "total":
+            line_k = f"{float(meta.get('line', 0)):g}"
+            scope = meta.get("scope")
+            bucket = totals if scope == "total" else (t1_map if scope == "t1" else t2_map)
+            bucket.setdefault(line_k, {"over": None, "under": None})
+            bucket[line_k]["over" if meta.get("over") else "under"] = odd
+        elif kind == "btts_min":
+            g_min = int(meta.get("min_goals", 1))
+            btts_map.setdefault(g_min, {"yes": None, "no": None})
+            btts_map[g_min]["yes" if meta.get("yes") else "no"] = odd
+        elif kind == "even_odd":
+            if meta.get("even"):
+                even_yes = odd
+            else:
+                even_no = odd
+        else:
+            extra_lines.append(f"{b.get('label')}: {_fmt_odd(odd)}")
+
+    lines: list[str] = []
+    if p1 is not None or p2 is not None:
+        lines.append(f"П1/П2: П1 {_fmt_odd(p1)} / П2 {_fmt_odd(p2)}")
+
+    if totals:
+        lines.append("ТОТАЛ:")
+        for k in sorted(totals.keys(), key=lambda x: float(x)):
+            lines.append(f"{k}: Б {_fmt_odd(totals[k]['over'])} / М {_fmt_odd(totals[k]['under'])}")
+
+    if t1_map:
+        lines.append("Индивидуальный тотал 1-го:")
+        for k in sorted(t1_map.keys(), key=lambda x: float(x)):
+            lines.append(f"{k}: Б {_fmt_odd(t1_map[k]['over'])} / М {_fmt_odd(t1_map[k]['under'])}")
+
+    if t2_map:
+        lines.append("Индивидуальный тотал 2-го:")
+        for k in sorted(t2_map.keys(), key=lambda x: float(x)):
+            lines.append(f"{k}: Б {_fmt_odd(t2_map[k]['over'])} / М {_fmt_odd(t2_map[k]['under'])}")
+
+    if btts_map:
+        lines.append("Обе забьют:")
+        for g_min in sorted(btts_map.keys()):
+            lines.append(f"По {g_min} и более: Да {_fmt_odd(btts_map[g_min]['yes'])} / Нет {_fmt_odd(btts_map[g_min]['no'])}")
+
+    if even_yes is not None or even_no is not None:
+        lines.append(f"ТОТАЛ ЧЁТ: Да {_fmt_odd(even_yes)} / Нет {_fmt_odd(even_no)}")
+
+    if extra_lines:
+        lines.append("ДРУГИЕ РЫНКИ:")
+        lines.extend(extra_lines)
+
+    return lines
+
+
+def _split_lines_into_chunks(header: str, lines: list[str], footer: str = "", max_len: int = 4000) -> list[str]:
+    if not lines:
+        return [f"{header}\n{footer}".strip()]
+    chunks: list[str] = []
+    cur = header
+    for ln in lines:
+        candidate = f"{cur}\n{ln}"
+        if len(candidate) + (len(footer) + 2 if footer else 0) > max_len:
+            chunks.append(cur)
+            cur = f"{header} (продолжение)\n{ln}"
+        else:
+            cur = candidate
+    if footer:
+        cur = f"{cur}\n\n{footer}"
+    chunks.append(cur)
+    return chunks
+
+
+def format_statistica_finished_chunks(rec: dict) -> list[str]:
+    opp1 = rec.get("opp1") or "Team1"
+    opp2 = rec.get("opp2") or "Team2"
+    code_tag = rec.get("code_tag") or f"#{rec.get('id')}"
+    dt_str = datetime.now().strftime("%H:%M %d-%m-%Y")
+    header = (
+        "FIFA18 ПЕНАЛЬТИ СТАТИСТИКА/ PENALTY STATISTICA:\n"
+        f"{dt_str} {code_tag}\n"
+        f"{_hashtag_team(opp1 + opp2)}\n"
+        f"{_hashtag_team(opp1)} {_hashtag_team(opp2)}"
+    )
+    lines = _build_statistica_lines(rec)
+    s1, s2 = rec.get("s1"), rec.get("s2")
+    footer = f"LIVE ({s1} - {s2})" if s1 is not None and s2 is not None else "FT"
+    return _split_lines_into_chunks(header, lines, footer=footer)
+
+
+def format_statistica_next_chunks(next_rec: dict | None) -> list[str]:
+    if not next_rec:
+        return ["⏰ До начала матча"]
+
+    opp1 = next_rec.get("opp1") or "Team1"
+    opp2 = next_rec.get("opp2") or "Team2"
+    code_tag = next_rec.get("code_tag") or f"#{next_rec.get('id')}"
+    dt_str = datetime.now().strftime("%H:%M %d-%m-%Y")
+    header = (
+        f"{dt_str} {code_tag}\n"
+        f"{_hashtag_team(opp1 + opp2)}\n"
+        f"{_hashtag_team(opp1)} {_hashtag_team(opp2)}"
+    )
+    lines = _build_statistica_lines(next_rec)
+    status = next_rec.get("status", "prematch")
+    s1, s2 = next_rec.get("s1"), next_rec.get("s2")
+    if status == "finished" and s1 is not None and s2 is not None:
+        footer = f"FT ({s1} - {s2})"
+    elif status == "live":
+        footer = f"LIVE ({s1} - {s2})" if s1 is not None and s2 is not None else "LIVE"
+    else:
+        footer = "⏰ До начала матча"
+    return _split_lines_into_chunks(header, lines, footer=footer)
+
+
+def send_chunks_with_ids(chunks: list[str]) -> list[dict] | None:
+    sent: list[dict] = []
+    for txt in chunks:
+        msg_id = tg_send_message(txt)
+        if not msg_id:
             return None
-        return (val > line) if is_over else (val < line)
-    if kind == "btts_min":
-        min_g = int(meta.get("min_goals", 1))
-        both_reached = (s1 >= min_g) and (s2 >= min_g)
-        return both_reached if bool(meta.get("yes", True)) else (not both_reached)
-    if kind == "even_odd":
-        is_even = (total_goals % 2) == 0
-        return is_even if bool(meta.get("even", True)) else (not is_even)
-    if kind == "win_to_nil":
-        side, yes = meta.get("side"), bool(meta.get("yes", True))
-        won = ((s1 > s2) and (s2 == 0)) if side == 1 else ((s2 > s1) and (s1 == 0))
-        return won if yes else (not won)
-    if kind == "extra_penalties":
-        extended = (s1 > 5) or (s2 > 5)
-        return extended if bool(meta.get("yes", True)) else (not extended)
-    if kind == "series5":
-        outcome = meta.get("outcome")
-        return (s1 > s2) if outcome == "1" else ((s2 > s1) if outcome == "2" else (s1 == s2))
-    return None
+        sent.append({"msg_id": msg_id, "last_text": txt})
+        time.sleep(0.25)
+    return sent
 
 
 def parse_match_score_and_status(g: dict) -> tuple[int | None, int | None, bool]:
@@ -621,81 +657,6 @@ def extract_time_tag(g: dict) -> str:
         if isinstance(ts_val, (int, float)) and ts_val > 0:
             return datetime.fromtimestamp(int(ts_val)).strftime("#t_%H_%M")
     return datetime.now().strftime("#t_%H_%M")
-
-
-def _split_lines_into_chunks(header: str, lines: list[str], max_len: int = 4000) -> list[str]:
-    if not lines:
-        return [header]
-    chunks: list[str] = []
-    cur = header
-    for ln in lines:
-        candidate = f"{cur}\n{ln}"
-        if len(candidate) > max_len:
-            chunks.append(cur)
-            cur = f"{header} (تابع)\n{ln}"
-        else:
-            cur = candidate
-    chunks.append(cur)
-    return chunks
-
-
-def format_finished_chunks(rec: dict) -> list[str]:
-    s1, s2 = int(rec["s1"]), int(rec["s2"])
-    code_tag = rec.get("code_tag") or f"#{rec.get('id')}"
-    time_tag = rec.get("time_tag") or datetime.now().strftime("#t_%H_%M")
-    opp1, opp2 = rec.get("opp1") or "Team1", rec.get("opp2") or "Team2"
-    status_icon = "✅" if s1 != s2 else "❌"
-    header = f"🏁 {code_tag} {time_tag}\n{status_icon} {opp1} ({s1}:{s2}) {opp2}"
-
-    raw_bets = rec.get("bets") if isinstance(rec.get("bets"), list) else []
-    if not raw_bets:
-        return [f"{header}\nلا توجد رهانات مسجلة قبل البداية"]
-
-    lines = [
-        f"{'✅' if (won := evaluate_bet(b, s1, s2)) is True else ('❌' if won is False else '▫️')} {b['label']} {float(b['odd']):.3f}".rstrip("0").rstrip(".")
-        for b in raw_bets
-    ]
-    return _split_lines_into_chunks(header, lines)
-
-
-def format_next_match_chunks(next_rec: dict | None) -> list[str]:
-    if not next_rec:
-        return ["⏭️ القادمة: لا توجد مباراة قادمة متاحة حالياً\n⏳ لم تبدأ بعد"]
-
-    opp1 = next_rec.get("opp1") or "Team1"
-    opp2 = next_rec.get("opp2") or "Team2"
-    tag = next_rec.get("code_tag") or f"#{next_rec.get('id')}"
-    status = next_rec.get("status", "prematch")
-
-    if status == "finished" and next_rec.get("s1") is not None and next_rec.get("s2") is not None:
-        status_line = f"🏁 نتيجة القادمة: {opp1} ({next_rec['s1']}:{next_rec['s2']}) {opp2}"
-    elif status == "live":
-        sc_txt = f"{next_rec['s1']}:{next_rec['s2']}" if next_rec.get("s1") is not None and next_rec.get("s2") is not None else "جارية"
-        status_line = f"⚽ بدأت الآن ({sc_txt}) — جاري التحديث..."
-    else:
-        status_line = "⏳ لم تبدأ بعد"
-
-    header = f"⏭️ القادمة {tag}: {opp1} vs {opp2}\n{status_line}"
-    bets = next_rec.get("bets") or []
-    if not bets:
-        return [f"{header}\n▫️ لا توجد أودز متاحة بعد"]
-
-    lines = [
-        f"▫️ {b['label']} {float(b['odd']):.3f}".rstrip("0").rstrip(".")
-        for b in bets
-    ]
-    return _split_lines_into_chunks(header, lines)
-
-
-def send_chunks_with_ids(chunks: list[str]) -> list[dict] | None:
-    sent: list[dict] = []
-    for txt in chunks:
-        msg_id = tg_send_message(txt)
-        if not msg_id:
-            return None
-        sent.append({"msg_id": msg_id, "last_text": txt})
-        time.sleep(0.25)
-    return sent
 
 
 def pick_next_prematch(raw_list: list, registry: dict, exclude_gid: str, posted_ids: set) -> dict | None:
@@ -802,8 +763,8 @@ def refresh_linked_next_matches(raw_list: list, headers: dict, state: dict) -> N
                 next_rec["status"] = "live"
 
         fin_rec = entry.get("finished_rec") or {}
-        fin_chunks = format_finished_chunks(fin_rec)
-        next_chunks = format_next_match_chunks(next_rec)
+        fin_chunks = format_statistica_finished_chunks(fin_rec)
+        next_chunks = format_statistica_next_chunks(next_rec)
 
         fin_count = int(entry.get("fin_chunks_count") or len(fin_chunks))
         next_messages = messages[fin_count:]
@@ -915,8 +876,8 @@ def sync_once(cookie: str, state: dict) -> None:
         if rec["finished"] and gid not in posted_ids and rec.get("s1") is not None and rec.get("s2") is not None:
             if not (rec["s1"] == 0 and rec["s2"] == 0 and not rec.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
                 next_rec = pick_next_prematch(raw_list, registry, gid, posted_ids)
-                fin_chunks = format_finished_chunks(rec)
-                next_chunks = format_next_match_chunks(next_rec)
+                fin_chunks = format_statistica_finished_chunks(rec)
+                next_chunks = format_statistica_next_chunks(next_rec)
                 sent = send_chunks_with_ids(fin_chunks + next_chunks)
                 if sent:
                     posted_ids.add(gid)
@@ -944,8 +905,8 @@ def sync_once(cookie: str, state: dict) -> None:
             if prev.get("s1") is not None and prev.get("s2") is not None:
                 if not (prev["s1"] == 0 and prev["s2"] == 0 and not prev.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
                     next_rec = pick_next_prematch(raw_list, registry, gid, posted_ids)
-                    fin_chunks = format_finished_chunks(prev)
-                    next_chunks = format_next_match_chunks(next_rec)
+                    fin_chunks = format_statistica_finished_chunks(prev)
+                    next_chunks = format_statistica_next_chunks(next_rec)
                     sent = send_chunks_with_ids(fin_chunks + next_chunks)
                     if sent:
                         posted_ids.add(gid)
