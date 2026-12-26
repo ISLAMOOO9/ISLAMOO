@@ -20,7 +20,7 @@ FEED_PATH_ALL = (
 )
 EVENTS_PATH_TMPL = (
     "/service-api/main-live-feed/v3/gameEvents"
-    "?cfView=3&countEvents=750&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en_GB&ref=288"
+    "?cfView=3&countEvents=1500&country=8&fcountry=8&gameId={game_id}&gr=518&lng=en_GB&ref=288"
 )
 
 STATE_FILE = "penalty18fifabot_state.json"
@@ -305,12 +305,25 @@ def parse_exact_score_from_item(item: dict) -> tuple[int, int] | None:
     return None
 
 
+def _extract_coef(raw: dict):
+    for k in ("C", "cf", "coef", "odds", "value", "k"):
+        v = raw.get(k)
+        if isinstance(v, (int, float)):
+            return float(v)
+        if isinstance(v, str):
+            try:
+                return float(v.strip())
+            except ValueError:
+                pass
+    return None
+
+
 def normalize_market_item(raw: dict, group_id=None, period_tag: str = "") -> dict:
     t_code = raw.get("T") if "T" in raw else raw.get("type")
     g_code = raw.get("G") if "G" in raw else (raw.get("groupId") if "groupId" in raw else group_id)
     p_val = raw.get("P") if "P" in raw else (raw.get("parameter") if "parameter" in raw else raw.get("param"))
-    coef = raw.get("C") if "C" in raw else raw.get("cf")
-    blocked = bool(raw.get("blocked") or raw.get("B"))
+    coef = _extract_coef(raw)
+    blocked = bool(raw.get("blocked") or raw.get("B") or raw.get("isBlocked"))
     return {
         "T": t_code,
         "G": g_code,
@@ -319,6 +332,7 @@ def normalize_market_item(raw: dict, group_id=None, period_tag: str = "") -> dic
         "blocked": blocked,
         "period": period_tag,
         "eventParams": raw.get("eventParams"),
+        "name": raw.get("name") or raw.get("N") or raw.get("title"),
     }
 
 
@@ -340,6 +354,12 @@ def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, d
         return f"{pfx}X", {"kind": "1x2", "side": 0}
     if t_code == 3:
         return f"{pfx}{opp2}", {"kind": "1x2", "side": 2}
+
+    # Double Chance (1X, 12, X2)
+    if t_code in (4, 5, 6):
+        mapping = {4: (f"{opp1} or X", "1X"), 5: (f"{opp1} or {opp2}", "12"), 6: (f"X or {opp2}", "X2")}
+        lbl, dc = mapping[t_code]
+        return f"{pfx}{lbl}", {"kind": "dc", "dc": dc}
 
     if g_code == 1094 or t_code in (2210, 2211, 2212):
         if t_code == 2210:
@@ -430,37 +450,56 @@ def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, d
             "yes": is_yes,
         }
 
+    raw_name = str(item.get("name") or "").strip()
+    if raw_name and not raw_name.isdigit():
+        p_part = f" ({p_val})" if p_val not in (None, "") else ""
+        return f"{pfx}{raw_name}{p_part}", {"kind": "dynamic", "T": t_code, "G": g_code, "P": p_val}
+
     p_part = f" ({p_val})" if p_val not in (None, "") else ""
     return f"{pfx}Option T={t_code} G={g_code}{p_part}", {"kind": "dynamic", "T": t_code, "G": g_code, "P": p_val}
 
 
 def collect_raw_market_items(g: dict, ev_json: dict | None = None) -> list[dict]:
     items: list[dict] = []
+
     for it in (g.get("E") or []):
         if isinstance(it, dict):
             items.append(normalize_market_item(it, period_tag="FT"))
     for grp in (g.get("AE") or []):
-        if isinstance(grp, dict) and isinstance(grp.get("ME"), list):
-            for it in grp["ME"]:
-                if isinstance(it, dict):
-                    items.append(normalize_market_item(it, group_id=grp.get("G"), period_tag="FT"))
-
-    def walk_groups(groups, period_tag: str):
-        for grp in (groups or []):
-            if not isinstance(grp, dict):
-                continue
-            gid = grp.get("groupId")
-            for sub_list in (grp.get("events") or []):
-                if isinstance(sub_list, list):
-                    for it in sub_list:
+        if isinstance(grp, dict):
+            gid = grp.get("G")
+            for key in ("ME", "E", "items", "events"):
+                sub = grp.get(key)
+                if isinstance(sub, list):
+                    for it in sub:
                         if isinstance(it, dict):
-                            items.append(normalize_market_item(it, group_id=gid, period_tag=period_tag))
+                            items.append(normalize_market_item(it, group_id=gid, period_tag="FT"))
+
+    def walk_node(node, period_tag: str, group_id=None):
+        if isinstance(node, list):
+            for entry in node:
+                walk_node(entry, period_tag, group_id=group_id)
+            return
+        if not isinstance(node, dict):
+            return
+
+        gid = node.get("groupId") if node.get("groupId") is not None else (node.get("G") if node.get("G") is not None else group_id)
+
+        if _extract_coef(node) is not None and ("T" in node or "type" in node or "eventParams" in node):
+            items.append(normalize_market_item(node, group_id=gid, period_tag=period_tag))
+
+        for k in ("events", "ME", "E", "markets", "odds", "items", "eventGroups", "subGames", "subGamesForMainGame", "childGames"):
+            if k in node:
+                walk_node(node[k], period_tag, group_id=gid)
 
     if isinstance(ev_json, dict):
-        walk_groups(ev_json.get("eventGroups"), "FT")
+        walk_node(ev_json.get("eventGroups"), "FT")
+        walk_node(ev_json.get("markets"), "FT")
         for idx, sg in enumerate(ev_json.get("subGamesForMainGame") or [], start=1):
-            if isinstance(sg, dict):
-                walk_groups(sg.get("eventGroups"), f"H{idx}")
+            walk_node(sg, f"H{idx}")
+        for idx, sg in enumerate(ev_json.get("subGames") or [], start=1):
+            walk_node(sg, f"S{idx}")
+
     return items
 
 
@@ -481,7 +520,7 @@ def extract_bets_from_game(g: dict, ev_json: dict | None = None) -> list[dict]:
         exact = parse_exact_score_from_item(it)
         p_tag = f"{exact[0]}-{exact[1]}" if exact else str(p_val)
         label, meta = build_dynamic_market_label(it, opp1, opp2)
-        uniq = f"{period}|{t_code}|{g_code}|{p_tag}|{label}"
+        uniq = f"{period}|{t_code}|{g_code}|{p_tag}|{label}|{odd}"
         if uniq in seen_keys:
             continue
         seen_keys.add(uniq)
@@ -498,6 +537,14 @@ def evaluate_bet(bet: dict, s1: int, s2: int) -> bool | None:
     if kind == "1x2":
         side = meta.get("side")
         return (s1 > s2) if side == 1 else ((s2 > s1) if side == 2 else (s1 == s2))
+    if kind == "dc":
+        dc = meta.get("dc")
+        if dc == "1X":
+            return s1 >= s2
+        if dc == "12":
+            return s1 != s2
+        if dc == "X2":
+            return s2 >= s1
     if kind == "handicap":
         side, line = meta.get("side"), float(meta.get("line", 0.0))
         return ((s1 + line) > s2) if side == 1 else ((s2 + line) > s1)
@@ -576,7 +623,23 @@ def extract_time_tag(g: dict) -> str:
     return datetime.now().strftime("#t_%H_%M")
 
 
-def format_finished_header(rec: dict) -> str:
+def _split_lines_into_chunks(header: str, lines: list[str], max_len: int = 4000) -> list[str]:
+    if not lines:
+        return [header]
+    chunks: list[str] = []
+    cur = header
+    for ln in lines:
+        candidate = f"{cur}\n{ln}"
+        if len(candidate) > max_len:
+            chunks.append(cur)
+            cur = f"{header} (تابع)\n{ln}"
+        else:
+            cur = candidate
+    chunks.append(cur)
+    return chunks
+
+
+def format_finished_chunks(rec: dict) -> list[str]:
     s1, s2 = int(rec["s1"]), int(rec["s2"])
     code_tag = rec.get("code_tag") or f"#{rec.get('id')}"
     time_tag = rec.get("time_tag") or datetime.now().strftime("#t_%H_%M")
@@ -586,18 +649,18 @@ def format_finished_header(rec: dict) -> str:
 
     raw_bets = rec.get("bets") if isinstance(rec.get("bets"), list) else []
     if not raw_bets:
-        return f"{header}\nلا توجد رهانات مسجلة قبل البداية"
+        return [f"{header}\nلا توجد رهانات مسجلة قبل البداية"]
 
     lines = [
         f"{'✅' if (won := evaluate_bet(b, s1, s2)) is True else ('❌' if won is False else '▫️')} {b['label']} {float(b['odd']):.3f}".rstrip("0").rstrip(".")
-        for b in raw_bets[:18]
+        for b in raw_bets
     ]
-    return f"{header}\n" + "\n".join(lines)
+    return _split_lines_into_chunks(header, lines)
 
 
-def format_next_match_section(next_rec: dict | None) -> str:
+def format_next_match_chunks(next_rec: dict | None) -> list[str]:
     if not next_rec:
-        return "\n\n⏭️ القادمة: لا توجد مباراة قادمة متاحة حالياً\n⏳ لم تبدأ بعد"
+        return ["⏭️ القادمة: لا توجد مباراة قادمة متاحة حالياً\n⏳ لم تبدأ بعد"]
 
     opp1 = next_rec.get("opp1") or "Team1"
     opp2 = next_rec.get("opp2") or "Team2"
@@ -612,21 +675,27 @@ def format_next_match_section(next_rec: dict | None) -> str:
     else:
         status_line = "⏳ لم تبدأ بعد"
 
+    header = f"⏭️ القادمة {tag}: {opp1} vs {opp2}\n{status_line}"
     bets = next_rec.get("bets") or []
-    odds_lines = [
+    if not bets:
+        return [f"{header}\n▫️ لا توجد أودز متاحة بعد"]
+
+    lines = [
         f"▫️ {b['label']} {float(b['odd']):.3f}".rstrip("0").rstrip(".")
-        for b in bets[:14]
+        for b in bets
     ]
-    odds_block = "\n".join(odds_lines) if odds_lines else "▫️ لا توجد أودز متاحة بعد"
-    return f"\n\n⏭️ القادمة {tag}: {opp1} vs {opp2}\n{odds_block}\n{status_line}"
+    return _split_lines_into_chunks(header, lines)
 
 
-def build_combined_message(finished_rec: dict, next_rec: dict | None) -> str:
-    base = format_finished_header(finished_rec)
-    tail = format_next_match_section(next_rec)
-    if len(base) + len(tail) > 4050:
-        base = base[: max(800, 4050 - len(tail) - 20)] + "\n..."
-    return base + tail
+def send_chunks_with_ids(chunks: list[str]) -> list[dict] | None:
+    sent: list[dict] = []
+    for txt in chunks:
+        msg_id = tg_send_message(txt)
+        if not msg_id:
+            return None
+        sent.append({"msg_id": msg_id, "last_text": txt})
+        time.sleep(0.25)
+    return sent
 
 
 def pick_next_prematch(raw_list: list, registry: dict, exclude_gid: str, posted_ids: set) -> dict | None:
@@ -694,9 +763,9 @@ def refresh_linked_next_matches(raw_list: list, headers: dict, state: dict) -> N
     for fin_gid, entry in list(linked_map.items()):
         if not isinstance(entry, dict) or entry.get("done"):
             continue
-        msg_id = int(entry.get("msg_id") or 0)
+        messages = entry.get("messages") or []
         next_rec = entry.get("next_rec")
-        if msg_id <= 0 or not isinstance(next_rec, dict):
+        if not messages or not isinstance(next_rec, dict):
             continue
         if now_ts - float(entry.get("last_edit_ts") or 0) < NEXT_REFRESH_SECONDS:
             continue
@@ -733,14 +802,26 @@ def refresh_linked_next_matches(raw_list: list, headers: dict, state: dict) -> N
                 next_rec["status"] = "live"
 
         fin_rec = entry.get("finished_rec") or {}
-        combined = build_combined_message(fin_rec, next_rec)
-        if combined != entry.get("last_text"):
-            if tg_edit_message(msg_id, combined):
-                entry["last_text"] = combined
-                entry["next_rec"] = next_rec
-                entry["last_edit_ts"] = now_ts
-        else:
-            entry["last_edit_ts"] = now_ts
+        fin_chunks = format_finished_chunks(fin_rec)
+        next_chunks = format_next_match_chunks(next_rec)
+
+        fin_count = int(entry.get("fin_chunks_count") or len(fin_chunks))
+        next_messages = messages[fin_count:]
+        for idx, ntxt in enumerate(next_chunks):
+            if idx < len(next_messages):
+                m_entry = next_messages[idx]
+                msg_id = int(m_entry.get("msg_id") or 0)
+                if msg_id > 0 and ntxt != m_entry.get("last_text"):
+                    if tg_edit_message(msg_id, ntxt):
+                        m_entry["last_text"] = ntxt
+            else:
+                msg_id = tg_send_message(ntxt)
+                if msg_id:
+                    messages.append({"msg_id": msg_id, "last_text": ntxt})
+
+        entry["messages"] = messages
+        entry["next_rec"] = next_rec
+        entry["last_edit_ts"] = now_ts
 
         if next_gid in registry:
             registry[next_gid]["bets"] = next_rec.get("bets") or registry[next_gid].get("bets") or []
@@ -834,16 +915,17 @@ def sync_once(cookie: str, state: dict) -> None:
         if rec["finished"] and gid not in posted_ids and rec.get("s1") is not None and rec.get("s2") is not None:
             if not (rec["s1"] == 0 and rec["s2"] == 0 and not rec.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
                 next_rec = pick_next_prematch(raw_list, registry, gid, posted_ids)
-                msg = build_combined_message(rec, next_rec)
-                msg_id = tg_send_message(msg)
-                if msg_id:
+                fin_chunks = format_finished_chunks(rec)
+                next_chunks = format_next_match_chunks(next_rec)
+                sent = send_chunks_with_ids(fin_chunks + next_chunks)
+                if sent:
                     posted_ids.add(gid)
-                    if next_rec and msg_id > 0:
+                    if next_rec:
                         linked_next_map[gid] = {
-                            "msg_id": msg_id,
+                            "messages": sent,
+                            "fin_chunks_count": len(fin_chunks),
                             "finished_rec": rec,
                             "next_rec": next_rec,
-                            "last_text": msg,
                             "last_edit_ts": time.time(),
                             "done": False,
                         }
@@ -862,16 +944,17 @@ def sync_once(cookie: str, state: dict) -> None:
             if prev.get("s1") is not None and prev.get("s2") is not None:
                 if not (prev["s1"] == 0 and prev["s2"] == 0 and not prev.get("confirmed_finish") and not ALLOW_ZERO_ZERO_UNCONFIRMED):
                     next_rec = pick_next_prematch(raw_list, registry, gid, posted_ids)
-                    msg = build_combined_message(prev, next_rec)
-                    msg_id = tg_send_message(msg)
-                    if msg_id:
+                    fin_chunks = format_finished_chunks(prev)
+                    next_chunks = format_next_match_chunks(next_rec)
+                    sent = send_chunks_with_ids(fin_chunks + next_chunks)
+                    if sent:
                         posted_ids.add(gid)
-                        if next_rec and msg_id > 0:
+                        if next_rec:
                             linked_next_map[gid] = {
-                                "msg_id": msg_id,
+                                "messages": sent,
+                                "fin_chunks_count": len(fin_chunks),
                                 "finished_rec": prev,
                                 "next_rec": next_rec,
-                                "last_text": msg,
                                 "last_edit_ts": time.time(),
                                 "done": False,
                             }
