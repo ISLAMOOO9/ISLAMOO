@@ -356,7 +356,6 @@ def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, d
         lbl, dc = mapping[t_code]
         return f"{pfx}{lbl}", {"kind": "dc", "dc": dc}
 
-    # Series after 5 penalties (G=1094)
     if g_code == 1094 or t_code in (2210, 2211, 2212):
         if t_code == 2210:
             return f"{pfx}After 5 Penalties - {opp1}", {"kind": "series5", "outcome": "1"}
@@ -365,12 +364,10 @@ def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, d
         if t_code == 2212:
             return f"{pfx}After 5 Penalties - {opp2}", {"kind": "series5", "outcome": "2"}
 
-    # Extra penalties (G=2270)
     if g_code == 2270 or t_code in (25, 26, 2511, 2512):
         is_yes = t_code in (25, 2511)
         return f"{pfx}Extra Penalties - {'Yes' if is_yes else 'No'}", {"kind": "extra_penalties", "yes": is_yes}
 
-    # Unconverted penalties total (G=50)
     if g_code == 50 and t_code in (4118, 4119) and p_val is not None:
         try:
             line_num = float(p_val)
@@ -383,12 +380,10 @@ def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, d
         except (ValueError, TypeError):
             pass
 
-    # First unconverted penalty (G=11146)
     if g_code == 11146 and t_code in (15627, 15628):
         team_name = opp1 if t_code == 15627 else opp2
         return f"{pfx}First Missed Penalty - {team_name}", {"kind": "first_unconverted", "side": 1 if t_code == 15627 else 2}
 
-    # Individual penalty shot (G=776)
     if g_code == 776 and t_code in (1422, 1423, 1424, 1425) and p_val is not None:
         shot_num = str(p_val).strip()
         if t_code in (1422, 1423):
@@ -405,7 +400,6 @@ def build_dynamic_market_label(item: dict, opp1: str, opp2: str) -> tuple[str, d
             "yes": t_code == 1424,
         }
 
-    # Win to nil (G=2866 / G=2867)
     if g_code == 2866 or t_code in (200, 205):
         return f"{pfx}{opp1} Win To Nil - {'Yes' if t_code == 200 else 'No'}", {"kind": "win_to_nil", "side": 1, "yes": t_code == 200}
     if g_code == 2867 or t_code in (195, 210):
@@ -557,6 +551,10 @@ def evaluate_bet(bet: dict, s1: int, s2: int) -> bool | None:
     if kind == "series5":
         outcome = meta.get("outcome")
         return (s1 > s2) if outcome == "1" else ((s2 > s1) if outcome == "2" else (s1 == s2))
+    if kind == "win_to_nil":
+        side = meta.get("side")
+        cond = (s1 > 0 and s2 == 0) if side == 1 else (s2 > 0 and s1 == 0)
+        return cond if bool(meta.get("yes", True)) else (not cond)
     return None
 
 
@@ -630,7 +628,7 @@ def format_match_chunks(rec: dict, phase: str) -> list[str]:
     time_tag = rec.get("time_tag") or datetime.now().strftime("#t_%H_%M")
     opp1, opp2 = rec.get("opp1") or "Team1", rec.get("opp2") or "Team2"
     s1, s2 = rec.get("s1"), rec.get("s2")
-    raw_bets = rec.get("bets") if isinstance(rec.get("bets"), list) else []
+    raw_bets = rec.get("prematch_bets") if isinstance(rec.get("prematch_bets"), list) else []
 
     if phase == "prematch":
         header = f"⏳ {code_tag} {time_tag}\n{opp1} vs {opp2}"
@@ -674,20 +672,17 @@ def send_match_messages(rec: dict, phase: str) -> list[dict] | None:
 
 
 def edit_match_messages(rec: dict, phase: str, entries: list[dict]) -> list[dict]:
+    if not entries:
+        return entries
     chunks = format_match_chunks(rec, phase)
     updated: list[dict] = []
-    for idx, txt in enumerate(chunks):
-        if idx < len(entries):
-            m = entries[idx]
-            msg_id = int(m.get("msg_id") or 0)
-            if msg_id > 0 and txt != m.get("last_text"):
-                if tg_edit_message(msg_id, txt):
-                    m["last_text"] = txt
-            updated.append(m)
-        else:
-            msg_id = tg_send_message(txt)
-            if msg_id:
-                updated.append({"msg_id": msg_id, "last_text": txt})
+    for idx, m in enumerate(entries):
+        msg_id = int(m.get("msg_id") or 0)
+        txt = chunks[idx] if idx < len(chunks) else chunks[-1]
+        if msg_id > 0 and txt != m.get("last_text"):
+            if tg_edit_message(msg_id, txt):
+                m["last_text"] = txt
+        updated.append(m)
     return updated
 
 
@@ -753,7 +748,7 @@ def sync_once(cookie: str, state: dict) -> None:
             "time_tag": extract_time_tag(g),
             "opp1": opp1,
             "opp2": opp2,
-            "bets": [],
+            "prematch_bets": [],
             "s1": None,
             "s2": None,
             "phase": "new",
@@ -779,10 +774,10 @@ def sync_once(cookie: str, state: dict) -> None:
             rec["s1"], rec["s2"] = s1, s2
 
         is_pre = is_prematch_feed(g) or ev_non_started
-        if is_pre and rec.get("phase") in ("new", "prematch"):
+        if is_pre and not rec.get("prematch_bets"):
             fresh_bets = extract_bets_from_game(g, ev_json)
             if fresh_bets:
-                rec["bets"] = fresh_bets
+                rec["prematch_bets"] = fresh_bets
 
         rec["confirmed_finish"] = bool(rec.get("confirmed_finish")) or confirmed_finish
         rec["feed_finished"] = bool(finished)
@@ -804,7 +799,6 @@ def sync_once(cookie: str, state: dict) -> None:
     live_candidates.sort(key=lambda x: x[0])
     pre_candidates.sort(key=lambda x: x[0])
 
-    # 1) فحص المباراة الشغالة الحالية
     if live_gid:
         rec = matches.get(live_gid)
         if not rec or rec.get("phase") == "finished":
@@ -837,7 +831,6 @@ def sync_once(cookie: str, state: dict) -> None:
                     rec["last_edit_ts"] = now_ts
                 matches[live_gid] = rec
 
-    # 2) فحص أي مباراة مرمية في القناة لم تُختَم بعد (حتى لو اختفت من الفيد)
     for gid, rec in list(matches.items()):
         if gid in (live_gid, next_gid) or rec.get("phase") == "finished" or not rec.get("messages"):
             continue
@@ -853,7 +846,6 @@ def sync_once(cookie: str, state: dict) -> None:
                     rec["messages"] = edit_match_messages(rec, "finished", rec["messages"])
                     matches[gid] = rec
 
-    # 3) إذا بدأت المباراة الموالية، تتحول فوراً إلى الشغالة
     if next_gid:
         nrec = matches.get(next_gid)
         if nrec and nrec.get("phase") == "finished":
@@ -868,7 +860,6 @@ def sync_once(cookie: str, state: dict) -> None:
                 nrec["last_edit_ts"] = now_ts
                 matches[live_gid] = nrec
 
-    # 4) تعيين مباراة شغالة واحدة إذا لم تكن موجودة
     if live_gid is None and live_candidates:
         chosen_live = live_candidates[0][1]
         rec = matches.get(chosen_live)
@@ -884,7 +875,6 @@ def sync_once(cookie: str, state: dict) -> None:
             matches[chosen_live] = rec
             live_gid = chosen_live
 
-    # 5) ضمان وجود مباراة موالية واحدة فقط (مرمية مرة واحدة فقط وتنتظر البداية)
     if next_gid and (next_gid == live_gid or next_gid not in active_feed_ids or matches.get(next_gid, {}).get("phase") == "finished"):
         next_gid = None
 
@@ -923,7 +913,7 @@ def sync_once(cookie: str, state: dict) -> None:
 def main() -> None:
     cookie = load_cookie()
     state = load_json(STATE_FILE, {})
-    print(f"Ready -> chat_id={CHANNEL_ID} | state={STATE_FILE} (1 Live + 1 Next only)")
+    print(f"Ready -> chat_id={CHANNEL_ID} | state={STATE_FILE} (strict edit + frozen prematch bets)")
     while True:
         try:
             sync_once(cookie, state)
